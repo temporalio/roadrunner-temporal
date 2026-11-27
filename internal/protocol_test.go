@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -41,4 +42,40 @@ func TestLocalActivityParams_FailureConverterDoesNotPanic(t *testing.T) {
 	require.NotPanics(t, func() {
 		_ = params.FailureConverter.ErrorToFailure(errors.New("boom"))
 	})
+}
+
+func TestCancelWorkflow_CauseOnTheWire(t *testing.T) {
+	options, err := json.Marshal(CancelWorkflow{RunID: "run-1", Cause: "because"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"runId":"run-1","cause":"because"}`, string(options))
+}
+
+func TestCancelWorkflow_EmptyCauseIsOmitted(t *testing.T) {
+	options, err := json.Marshal(CancelWorkflow{RunID: "run-1"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"runId":"run-1"}`, string(options))
+}
+
+func TestCancelExternalWorkflow_ReasonOnTheWire(t *testing.T) {
+	options, err := json.Marshal(CancelExternalWorkflow{
+		Namespace:  "ns",
+		WorkflowID: "wf-1",
+		RunID:      "run-1",
+		Reason:     "because",
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"namespace":"ns","workflowID":"wf-1","runID":"run-1","reason":"because"}`, string(options))
+}
+
+func TestCancelExternalWorkflow_EmptyReasonIsOmitted(t *testing.T) {
+	options, err := json.Marshal(CancelExternalWorkflow{Namespace: "ns", WorkflowID: "wf-1", RunID: "run-1"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"namespace":"ns","workflowID":"wf-1","runID":"run-1"}`, string(options))
+}
+
+func TestCancelExternalWorkflow_ReasonDecodedFromWorkerPayload(t *testing.T) {
+	decoded, err := InitCommand("CancelExternalWorkflow")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(`{"namespace":"ns","workflowID":"wf-1","runID":"run-1","reason":"because"}`), &decoded))
+	require.Equal(t, "because", decoded.(*CancelExternalWorkflow).Reason)
 }
