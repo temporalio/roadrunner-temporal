@@ -85,7 +85,7 @@
       "$ref": "https://raw.githubusercontent.com/roadrunner-server/pool/refs/heads/master/schema.json"
     },
     "external_storage": {
-      "description": "Offloads large payloads to an external store and keeps only references in the workflow history. The worker resolves the references before payloads reach PHP, and the replay RPC uses the same storage.",
+      "description": "Offloads large payloads to an external store and keeps only references in workflow history. The worker resolves references before payloads reach PHP, and the replay RPC uses the same storage.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -96,12 +96,31 @@
           "default": "s3"
         },
         "payload_size_threshold": {
-          "description": "Minimum serialized payload size in bytes that is stored externally. 0 uses the sdk-go default of 256 KiB.",
+          "description": "Minimum serialized payload size in bytes to store externally. Set to 0 to use the sdk-go default of 256 KiB.",
           "type": "integer",
           "minimum": 0
         },
         "s3": {
           "$ref": "#/$defs/S3"
+        }
+      },
+      "if": {
+        "properties": {
+          "driver": {
+            "const": "s3"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "s3"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "s3"
+          ]
         }
       }
     },
@@ -207,44 +226,55 @@
       }
     },
     "S3": {
-      "description": "Settings of the built-in S3 driver.",
+      "description": "Settings for the built-in S3 driver.",
       "type": "object",
       "additionalProperties": false,
       "required": [
         "bucket"
       ],
+      "dependentRequired": {
+        "key": [
+          "secret"
+        ],
+        "secret": [
+          "key"
+        ]
+      },
       "properties": {
         "driver_name": {
-          "description": "Driver name that is written into each reference. Use the same name in every client and worker. Changing it breaks the retrieval of payloads that are already stored.",
+          "description": "Driver name written into each reference. Use the same name in all clients and workers. Changing this value breaks retrieval of stored payloads.",
           "type": "string",
           "default": "aws.s3driver"
         },
         "bucket": {
-          "description": "S3 bucket for the payloads.",
+          "description": "S3 bucket for stored payloads.",
           "type": "string",
           "minLength": 1
         },
         "region": {
-          "description": "AWS region. If omitted, the default AWS configuration chain is used. Startup fails when no region is found.",
+          "description": "AWS region. If omitted, the default AWS configuration chain supplies the region. Startup fails when no region is found.",
           "type": "string"
         },
         "endpoint": {
           "description": "Custom S3 endpoint, for example MinIO or LocalStack. Must be an absolute http or https URL.",
           "type": "string",
-          "format": "uri"
+          "format": "uri",
+          "pattern": "^https?://[^/]+"
         },
         "force_path_style": {
-          "description": "Use path-style addressing. MinIO requires it.",
+          "description": "Use path-style addressing. MinIO requires this setting.",
           "type": "boolean",
           "default": false
         },
         "key": {
-          "description": "Access key ID. Set it together with `secret`; otherwise the default AWS credentials chain is used.",
-          "type": "string"
+          "description": "Access key ID. Set it with `secret`, or omit both to use the default AWS credentials chain.",
+          "type": "string",
+          "minLength": 1
         },
         "secret": {
-          "description": "Secret access key. Set it together with `key`.",
-          "type": "string"
+          "description": "Secret access key. Set it with `key`.",
+          "type": "string",
+          "minLength": 1
         }
       }
     }
