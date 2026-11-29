@@ -99,13 +99,24 @@ type Lambda struct {
 	GracefulTimeout time.Duration `mapstructure:"graceful_timeout"`
 }
 
-const lambdaResponseReserve = time.Second
+const (
+	defaultLambdaGracefulTimeout = 5 * time.Second
+	lambdaResponseReserve        = time.Second
+)
 
 func (l *Lambda) InitDefaults() error {
 	const op = errors.Op("init_defaults_temporal_lambda")
 
+	if l.GracefulTimeout < 0 {
+		return errors.E(op, errors.Str("temporal.lambda.graceful_timeout must not be negative"))
+	}
+
+	if l.ShutdownBuffer < 0 {
+		return errors.E(op, errors.Str("temporal.lambda.shutdown_buffer must not be negative"))
+	}
+
 	if l.GracefulTimeout == 0 {
-		l.GracefulTimeout = time.Second * 5
+		l.GracefulTimeout = defaultLambdaGracefulTimeout
 	}
 
 	if l.ShutdownBuffer == 0 {
@@ -277,6 +288,10 @@ func (c *Config) InitDefault() error {
 			}
 			seen[encoding] = struct{}{}
 		}
+	}
+
+	if err := c.Lambda.InitDefaults(); err != nil {
+		return errors.E(op, err)
 	}
 
 	return nil

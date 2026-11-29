@@ -124,6 +124,23 @@
         }
       }
     },
+    "lambda": {
+      "description": "Settings for AWS Lambda mode. Active only when the AWS_LAMBDA_RUNTIME_API environment variable is set.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "graceful_timeout": {
+          "description": "Maximum time each Temporal worker waits for in-flight tasks to finish at the end of an invocation. Must not be negative.",
+          "$ref": "https://raw.githubusercontent.com/roadrunner-server/roadrunner/refs/heads/master/schemas/config/3.0.schema.json#/definitions/Duration",
+          "default": "5s"
+        },
+        "shutdown_buffer": {
+          "description": "Time reserved before the Lambda invocation deadline to stop workers, drain in-flight tasks, and send the Runtime API response. Must exceed graceful_timeout. Defaults to graceful_timeout plus 1s.",
+          "$ref": "https://raw.githubusercontent.com/roadrunner-server/roadrunner/refs/heads/master/schemas/config/3.0.schema.json#/definitions/Duration",
+          "default": "6s"
+        }
+      }
+    },
     "tls": {
       "description": "Temporal TLS configuration.",
       "type": "object",

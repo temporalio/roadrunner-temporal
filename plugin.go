@@ -198,11 +198,6 @@ func (p *Plugin) Serve() chan error {
 
 	lambdaMode := os.Getenv(lambdaRuntimeAPIEnv) != ""
 	if lambdaMode {
-		if err := p.config.Lambda.InitDefaults(); err != nil {
-			errCh <- errors.E(op, err)
-			return errCh
-		}
-
 		p.log.Info("lambda runtime detected, the workers are cycled per invocation")
 		p.stopTemporalWorkersLocked()
 
