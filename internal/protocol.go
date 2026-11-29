@@ -391,41 +391,36 @@ type NexusOperationStarted struct {
 	Links []NexusLink `json:"links,omitempty"`
 }
 
-// NexusOperationOptions is PHP's "options" DTO. Endpoint/service also appear here
-// but are ignored — the top-level ExecuteNexusOperation fields are authoritative.
+// NexusOperationOptions is the PHP options DTO for ExecuteNexusOperation.
 type NexusOperationOptions struct {
-	// nanoseconds (PHP DateIntervalType default; matches Go time.Duration encoding).
-	ScheduleToCloseTimeout time.Duration `json:"scheduleToCloseTimeout,omitempty"`
-	// Maximum time to wait for the operation to be started by the handler. Requires Temporal Server 1.31.0+.
-	ScheduleToStartTimeout time.Duration `json:"scheduleToStartTimeout,omitempty"`
-	// Maximum time an async operation may take to complete after starting. Requires Temporal Server 1.31.0+.
-	StartToCloseTimeout time.Duration `json:"startToCloseTimeout,omitempty"`
-	// 0=Unspecified, 1=Abandon, 2=TryCancel, 3=WaitRequested, 4=WaitCompleted.
-	CancellationType int `json:"cancellationType,omitempty"`
-	// Single-line summary; the SDK carries it as command UserMetadata.
+	// ScheduleToCloseTimeout is in nanoseconds to match PHP DateIntervalType encoding.
+	ScheduleToCloseTimeout time.Duration `json:"scheduleToCloseTimeout,omitzero"`
+	// ScheduleToStartTimeout is the maximum wait time before a handler starts the operation. Requires Temporal Server 1.31.0+.
+	ScheduleToStartTimeout time.Duration `json:"scheduleToStartTimeout,omitzero"`
+	// StartToCloseTimeout is the maximum run time for an async operation after start. Requires Temporal Server 1.31.0+.
+	StartToCloseTimeout time.Duration `json:"startToCloseTimeout,omitzero"`
+	// CancellationType: 0=Unspecified, 1=Abandon, 2=TryCancel, 3=WaitRequested, 4=WaitCompleted.
+	CancellationType int `json:"cancellationType,omitzero"`
+	// Summary is a single-line description recorded in command user metadata.
 	Summary string `json:"summary,omitempty"`
 }
 
-// GetNexusOperationStarted: PHP → Go, listen-and-wait for the start ack of a
-// caller-side Nexus op by its original ExecuteNexusOperation message ID.
+// GetNexusOperationStarted: PHP -> Go, wait for the start result of a caller-side Nexus operation.
 type GetNexusOperationStarted struct {
 	ID uint64 `json:"id"`
 }
 
-// ExecuteNexusOperation: PHP → Go, workflow calling a Nexus operation.
+// ExecuteNexusOperation: PHP -> Go, workflow calling a Nexus operation.
 type ExecuteNexusOperation struct {
-	Endpoint  string                `json:"endpoint"`
-	Service   string                `json:"service"`
-	Operation string                `json:"operation"`
-	Options   NexusOperationOptions `json:"options,omitempty"`
-	// Raw HTTP-style headers propagated to handler's OperationContext.
-	// Separate from the Temporal interceptor `Header` (typed payloads).
-	NexusHeaders map[string]string `json:"nexusHeaders,omitempty"`
+	Endpoint     string                `json:"endpoint"`
+	Service      string                `json:"service"`
+	Operation    string                `json:"operation"`
+	Options      NexusOperationOptions `json:"options,omitzero"`
+	NexusHeaders map[string]string     `json:"nexusHeaders,omitempty"`
 }
 
-// NexusOperationParams builds ExecuteNexusOperationParams (single-payload by spec).
-// The Header arg is unused (Nexus headers travel on NexusHeaders); kept for symmetry.
-func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payloads, _ *commonpb.Header) bindings.ExecuteNexusOperationParams {
+// NexusOperationParams builds ExecuteNexusOperationParams for a single-payload Nexus input.
+func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payloads) bindings.ExecuteNexusOperationParams {
 	var input *commonpb.Payload
 	if pls := payloads.GetPayloads(); len(pls) > 0 {
 		input = pls[0]
@@ -550,12 +545,6 @@ func CommandName(cmd any) (string, error) {
 		return invokeNexusOperationCommand, nil
 	case CancelNexusOperation, *CancelNexusOperation:
 		return cancelNexusOperationCommand, nil
-	case ExecuteNexusOperation, *ExecuteNexusOperation:
-		return executeNexusOperationCommand, nil
-	case GetNexusOperationStarted, *GetNexusOperationStarted:
-		return getNexusOperationStartedCommand, nil
-	case NexusOperationStarted, *NexusOperationStarted:
-		return nexusOperationStartedCommand, nil
 	default:
 		return "", errors.E(op, errors.Errorf("undefined command type: %s", cmd))
 	}

@@ -3,13 +3,11 @@ package aggregatedpool
 import (
 	"context"
 	"fmt"
-	"maps"
+	"log/slog"
 	"net/url"
-	"sync"
 	"sync/atomic"
 
-	"log/slog"
-
+	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/roadrunner-server/goridge/v4/pkg/frame"
 	"github.com/roadrunner-server/pool/v2/payload"
 	"github.com/temporalio/roadrunner-temporal/v6/api"
@@ -18,21 +16,18 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
-
-	"github.com/nexus-rpc/sdk-go/nexus"
 )
 
 // Type Go and Java handlers put on a failed operation error.
 const nexusOperationErrorType = "OperationError"
 
-// NexusHandler forwards handler-side Nexus Start/Cancel to PHP via the activity pool.
+// NexusHandler forwards handler-side Nexus Start and Cancel calls to PHP through the activity pool.
 type NexusHandler struct {
 	codec     api.Codec
 	pool      api.Pool
 	log       *slog.Logger
 	namespace string
-	seqID     uint64
-	pldPool   *sync.Pool
+	seqID     atomic.Uint64
 }
 
 func NewNexusHandler(codec api.Codec, pool api.Pool, log *slog.Logger, namespace string) *NexusHandler {
@@ -41,11 +36,6 @@ func NewNexusHandler(codec api.Codec, pool api.Pool, log *slog.Logger, namespace
 		pool:      pool,
 		log:       log,
 		namespace: namespace,
-		pldPool: &sync.Pool{
-			New: func() any {
-				return new(payload.Payload)
-			},
-		},
 	}
 }
 
@@ -62,15 +52,66 @@ func (op *nexusOperation) Name() string {
 }
 
 func (op *nexusOperation) Start(ctx context.Context, input converter.RawValue, options nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[converter.RawValue], error) {
-	return op.handler.startOperation(ctx, op.taskQueue, op.serviceName, op.name, input.Payload(), options)
+	h := op.handler
+	h.log.Debug("nexus start operation", "service", op.serviceName, "operation", op.name, tq, op.taskQueue)
+
+	msg := &internal.Message{
+		ID: h.seqID.Add(1),
+		Command: internal.InvokeNexusOperation{
+			Service:         op.serviceName,
+			Operation:       op.name,
+			Namespace:       h.namespace,
+			TaskQueue:       op.taskQueue,
+			RequestID:       options.RequestID,
+			Callback:        options.CallbackURL,
+			CallbackHeaders: options.CallbackHeader,
+			Headers:         options.Header,
+			Links:           nexusLinksToInternal(options.Links),
+		},
+	}
+
+	if p := input.Payload(); p != nil {
+		msg.Payloads = &commonpb.Payloads{Payloads: []*commonpb.Payload{p}}
+	}
+
+	retMsg, err := h.roundTrip(ctx, op.taskQueue, msg, "nexus start")
+	if err != nil {
+		return nil, err
+	}
+
+	return h.decodeStartReply(ctx, retMsg)
 }
 
 func (op *nexusOperation) Cancel(ctx context.Context, token string, options nexus.CancelOperationOptions) error {
-	return op.handler.cancelOperation(ctx, op.taskQueue, op.serviceName, op.name, token, options)
+	h := op.handler
+	h.log.Debug("nexus cancel operation", "service", op.serviceName, "operation", op.name, "token", token, tq, op.taskQueue)
+
+	msg := &internal.Message{
+		ID: h.seqID.Add(1),
+		Command: internal.CancelNexusOperation{
+			Service:        op.serviceName,
+			Operation:      op.name,
+			Namespace:      h.namespace,
+			TaskQueue:      op.taskQueue,
+			OperationToken: token,
+			Headers:        options.Header,
+		},
+	}
+
+	retMsg, err := h.roundTrip(ctx, op.taskQueue, msg, "nexus cancel")
+	if err != nil {
+		return err
+	}
+
+	if retMsg.Failure != nil {
+		return temporal.GetDefaultFailureConverter().FailureToError(retMsg.Failure)
+	}
+
+	return nil
 }
 
 // CreateNexusService builds a nexus.Service with pass-through operations.
-func (h *NexusHandler) CreateNexusService(taskQueue string, serviceName string, operationNames []string) *nexus.Service {
+func (h *NexusHandler) CreateNexusService(taskQueue, serviceName string, operationNames []string) (*nexus.Service, error) {
 	svc := nexus.NewService(serviceName)
 	ops := make([]nexus.RegisterableOperation, 0, len(operationNames))
 	for _, name := range operationNames {
@@ -81,99 +122,56 @@ func (h *NexusHandler) CreateNexusService(taskQueue string, serviceName string, 
 			handler:     h,
 		})
 	}
-	svc.MustRegister(ops...)
-	return svc
+
+	if err := svc.Register(ops...); err != nil {
+		return nil, fmt.Errorf("register operations for nexus service %q on task queue %q: %w", serviceName, taskQueue, err)
+	}
+
+	return svc, nil
 }
 
-func (h *NexusHandler) startOperation(
-	ctx context.Context,
-	taskQueue string,
-	serviceName string,
-	operationName string,
-	input *commonpb.Payload,
-	options nexus.StartOperationOptions,
-) (nexus.HandlerStartOperationResult[converter.RawValue], error) {
-	h.log.Debug("nexus start operation", "service", serviceName, "operation", operationName, tq, taskQueue)
-
-	links := nexusLinksToInternal(options.Links)
-
-	msg := &internal.Message{
-		ID: atomic.AddUint64(&h.seqID, 1),
-		Command: internal.InvokeNexusOperation{
-			Service:         serviceName,
-			Operation:       operationName,
-			Namespace:       h.namespace,
-			TaskQueue:       taskQueue,
-			RequestID:       options.RequestID,
-			Callback:        options.CallbackURL,
-			CallbackHeaders: maps.Clone(options.CallbackHeader),
-			Headers:         maps.Clone(options.Header),
-			Links:           links,
-		},
-	}
-
-	if input != nil {
-		msg.Payloads = &commonpb.Payloads{Payloads: []*commonpb.Payload{input}}
-	}
-
-	r, err := h.roundTrip(ctx, taskQueue, msg, "nexus request")
-	if err != nil {
-		return nil, err
-	}
-
-	out := make([]*internal.Message, 0, 1)
-	if err := h.codec.Decode(r, &out); err != nil {
-		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "decode nexus response", err)
-	}
-
-	if len(out) != 1 {
-		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "invalid nexus worker response", nil)
-	}
-
-	return h.decodeStartReply(ctx, out[0])
-}
-
-// roundTrip encodes msg, executes it on the worker pool, and returns the raw
-// reply payload. Failures come back as *nexus.HandlerError; what distinguishes
-// the request kind in messages ("nexus request" / "nexus cancel request").
-func (h *NexusHandler) roundTrip(ctx context.Context, taskQueue string, msg *internal.Message, what string) (*payload.Payload, error) {
-	pl := h.getPld()
-	defer h.putPld(pl)
+// roundTrip encodes msg, runs it on the worker pool, and decodes the single reply message.
+func (h *NexusHandler) roundTrip(ctx context.Context, taskQueue string, msg *internal.Message, what string) (*internal.Message, error) {
+	pl := getPld()
+	defer putPld(pl)
 
 	if err := h.codec.Encode(&internal.Context{TaskQueue: taskQueue}, pl, msg); err != nil {
-		// Encoding our own request is a deterministic local bug, not a transient
-		// fault — don't ask the server to retry it.
-		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "encode "+what, err)
+		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "encode "+what+" request", err)
 	}
 
 	ch := make(chan struct{}, 1)
 	result, err := h.pool.Exec(ctx, pl, ch)
 	if err != nil {
-		// Pool returned before queueing — typically pool busy / exec rejected; retryable.
-		return nil, newNexusHandlerError(nexus.HandlerErrorTypeUnavailable, nexus.HandlerErrorRetryBehaviorRetryable, "exec "+what, err)
+		return nil, newNexusHandlerError(nexus.HandlerErrorTypeUnavailable, nexus.HandlerErrorRetryBehaviorRetryable, "exec "+what+" request", err)
 	}
 
+	var raw *payload.Payload
 	select {
 	case pld := <-result:
 		if pld.Error() != nil {
-			// Worker-side execution failure: retryable per Nexus spec for INTERNAL.
 			return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorUnspecified, "nexus worker exec error", pld.Error())
 		}
 		if pld.Payload().Flags&frame.STREAM != 0 {
 			ch <- struct{}{}
-			// Streaming worker replies violate the protocol; server-side fault.
 			return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "streaming is not supported", nil)
 		}
-		return pld.Payload(), nil
+		raw = pld.Payload()
 	default:
-		// Pool returned a result channel without a value — should not happen on a
-		// healthy pool. Treat as transient.
 		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorRetryable, "nexus worker empty response", nil)
 	}
+
+	out := make([]*internal.Message, 0, 1)
+	if err := h.codec.Decode(raw, &out); err != nil {
+		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "decode "+what+" response", err)
+	}
+
+	if len(out) != 1 {
+		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "invalid "+what+" worker response", nil)
+	}
+
+	return out[0], nil
 }
 
-// decodeStartReply maps a PHP→Go reply into the SDK start-result shape.
-// Variants: *NexusOperationStarted (sync/async), nil+Failure, nil+nil → HandlerError.
 func (h *NexusHandler) decodeStartReply(ctx context.Context, retMsg *internal.Message) (nexus.HandlerStartOperationResult[converter.RawValue], error) {
 	switch reply := retMsg.Command.(type) {
 	case *internal.NexusOperationStarted:
@@ -206,7 +204,6 @@ func (h *NexusHandler) decodeStartReply(ctx context.Context, retMsg *internal.Me
 	}
 }
 
-// nexusLinksToInternal converts SDK links to wire form, dropping URL-less entries.
 func nexusLinksToInternal(links []nexus.Link) []internal.NexusLink {
 	out := make([]internal.NexusLink, 0, len(links))
 	for _, l := range links {
@@ -218,11 +215,11 @@ func nexusLinksToInternal(links []nexus.Link) []internal.NexusLink {
 	return out
 }
 
-// nexusLinksFromInternal: drop entries with empty url/type or unparseable URL.
-func nexusLinksFromInternal(links []internal.NexusLink, log *slog.Logger) []nexus.Link {
+func forwardNexusLinks(ctx context.Context, links []internal.NexusLink, log *slog.Logger) {
 	if len(links) == 0 {
-		return nil
+		return
 	}
+
 	out := make([]nexus.Link, 0, len(links))
 	for _, l := range links {
 		if l.URL == "" || l.Type == "" {
@@ -235,12 +232,7 @@ func nexusLinksFromInternal(links []internal.NexusLink, log *slog.Logger) []nexu
 		}
 		out = append(out, nexus.Link{URL: u, Type: l.Type})
 	}
-	return out
-}
 
-// forwardNexusLinks ships valid links to handler ctx; bare ctx → warn+drop.
-func forwardNexusLinks(ctx context.Context, links []internal.NexusLink, log *slog.Logger) {
-	out := nexusLinksFromInternal(links, log)
 	if len(out) == 0 {
 		return
 	}
@@ -248,6 +240,7 @@ func forwardNexusLinks(ctx context.Context, links []internal.NexusLink, log *slo
 		log.Warn("nexus handler ctx missing; response links dropped", "links", len(out))
 		return
 	}
+
 	nexus.AddHandlerLinks(ctx, out...)
 }
 
@@ -274,80 +267,11 @@ func nexusErrorFromFailure(f *failurepb.Failure) error {
 	return fc.FailureToError(f)
 }
 
-func (h *NexusHandler) cancelOperation(
-	ctx context.Context,
-	taskQueue string,
-	serviceName string,
-	operationName string,
-	token string,
-	options nexus.CancelOperationOptions,
-) error {
-	h.log.Debug("nexus cancel operation", "service", serviceName, "operation", operationName, "token", token, tq, taskQueue)
-
-	msg := &internal.Message{
-		ID: atomic.AddUint64(&h.seqID, 1),
-		Command: internal.CancelNexusOperation{
-			Service:        serviceName,
-			Operation:      operationName,
-			Namespace:      h.namespace,
-			TaskQueue:      taskQueue,
-			OperationToken: token,
-			Headers:        maps.Clone(options.Header),
-		},
-	}
-
-	r, err := h.roundTrip(ctx, taskQueue, msg, "nexus cancel request")
-	if err != nil {
-		return err
-	}
-
-	return h.decodeCancelReply(r)
-}
-
-// decodeCancelReply maps the PHP cancel reply: always exactly one message; a
-// rejected cancel carries a Failure (HandlerException on the PHP side), a
-// resolved cancel carries none.
-func (h *NexusHandler) decodeCancelReply(r *payload.Payload) error {
-	out := make([]*internal.Message, 0, 1)
-	if err := h.codec.Decode(r, &out); err != nil {
-		return newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "decode nexus cancel response", err)
-	}
-
-	if len(out) != 1 {
-		return newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "invalid nexus worker cancel response", nil)
-	}
-
-	if out[0].Failure != nil {
-		return temporal.GetDefaultFailureConverter().FailureToError(out[0].Failure)
-	}
-
-	return nil
-}
-
-// newNexusHandlerError constructs a *nexus.HandlerError with explicit type and
-// retry behavior. cause may be nil. The cause string is appended to Message so
-// it surfaces via Error() (HandlerError.Error() doesn't print Cause), while the
-// original error is preserved for errors.Unwrap / errors.Is.
 func newNexusHandlerError(typ nexus.HandlerErrorType, retry nexus.HandlerErrorRetryBehavior, message string, cause error) *nexus.HandlerError {
-	full := message
-	if cause != nil {
-		full = message + ": " + cause.Error()
-	}
 	return &nexus.HandlerError{
 		Type:          typ,
-		Message:       full,
+		Message:       message,
 		RetryBehavior: retry,
 		Cause:         cause,
 	}
-}
-
-func (h *NexusHandler) getPld() *payload.Payload {
-	return h.pldPool.Get().(*payload.Payload)
-}
-
-func (h *NexusHandler) putPld(pld *payload.Payload) {
-	pld.Codec = 0
-	pld.Context = nil
-	pld.Body = nil
-	h.pldPool.Put(pld)
 }

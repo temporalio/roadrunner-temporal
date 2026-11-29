@@ -509,7 +509,7 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 			"operation", command.Operation,
 		)
 
-		params := command.NexusOperationParams(msg.Payloads, msg.Header)
+		params := command.NexusOperationParams(msg.Payloads)
 
 		nexusSeq := wp.env.ExecuteNexusOperation(
 			params,

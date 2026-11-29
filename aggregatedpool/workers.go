@@ -203,6 +203,9 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandle
 
 		if actDef.disableActivityWorkers {
 			log.Debug("activity workers disabled", tq, workerInfo.TaskQueue)
+			if len(workerInfo.NexusServices) > 0 {
+				log.Warn("activity workers disabled; skipping nexus services", tq, workerInfo.TaskQueue, "count", len(workerInfo.NexusServices))
+			}
 			// add worker to the pool without activities
 			workers = append(workers, wrk)
 			continue
@@ -217,16 +220,20 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandle
 
 			log.Debug("activity registered", tq, workerInfo.TaskQueue, "workflow name", activity.Name)
 		}
-		if nexusHandler != nil && len(wi[i].NexusServices) > 0 {
-			for _, ns := range wi[i].NexusServices {
-				err := registerNexusService(func() {
-					wrk.RegisterNexusService(nexusHandler.CreateNexusService(wi[i].TaskQueue, ns.Name, ns.Operations))
-				}, ns.Name, wi[i].TaskQueue)
+		if nexusHandler != nil && len(workerInfo.NexusServices) > 0 {
+			for _, ns := range workerInfo.NexusServices {
+				svc, err := nexusHandler.CreateNexusService(workerInfo.TaskQueue, ns.Name, ns.Operations)
+				if err != nil {
+					return nil, errors.E(errors.Op("temporal_register_nexus_service"), err)
+				}
+				err = registerNexusService(func() {
+					wrk.RegisterNexusService(svc)
+				}, ns.Name, workerInfo.TaskQueue)
 				if err != nil {
 					return nil, err
 				}
 
-				log.Debug("nexus service registered", tq, wi[i].TaskQueue, "service", ns.Name, "ops", ns.Operations)
+				log.Debug("nexus service registered", tq, workerInfo.TaskQueue, "service", ns.Name, "ops", ns.Operations)
 			}
 		}
 

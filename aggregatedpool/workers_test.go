@@ -268,22 +268,58 @@ func TestRegisterWorkflow_NonStringPanic_Handled(t *testing.T) {
 	assert.Contains(t, err.Error(), "42", "should preserve a non-string panic value")
 }
 
-func TestRegisterNexusService_NoPanic_OK(t *testing.T) {
-	require.NoError(t, registerNexusService(func() {}, "billing", "my-task-queue"))
-}
-
-func TestRegisterNexusService_DuplicateOperation_ReturnsError(t *testing.T) {
+func TestCreateNexusService_InvalidOperations(t *testing.T) {
 	h := &NexusHandler{}
 
-	// CreateNexusService -> svc.MustRegister panics on a duplicate operation name;
-	// the guard must turn that runtime (PHP-supplied) panic into a clean error.
-	err := registerNexusService(func() {
-		h.CreateNexusService("my-task-queue", "billing", []string{"charge", "charge"})
-	}, "billing", "my-task-queue")
+	cases := []struct {
+		name       string
+		operations []string
+		wantErr    string
+	}{
+		{
+			name:       "duplicate operation name",
+			operations: []string{"charge", "charge"},
+			wantErr:    "duplicate operations: charge",
+		},
+		{
+			name:       "empty operation name",
+			operations: []string{""},
+			wantErr:    "no name",
+		},
+	}
 
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := h.CreateNexusService("my-task-queue", "billing", tc.operations)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "billing")
+			assert.Contains(t, err.Error(), "my-task-queue")
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestTemporalWorkers_DuplicateNexusService_ReturnsError(t *testing.T) {
+	temporalClient, err := client.NewLazyClient(client.Options{})
+	require.NoError(t, err)
+	t.Cleanup(temporalClient.Close)
+
+	log := slog.New(slog.DiscardHandler)
+	actDef := NewActivityDefinition(nil, nil, log, false)
+	nexusHandler := NewNexusHandler(nil, nil, log, "default")
+
+	workers := []*internal.WorkerInfo{{
+		TaskQueue: "nexus-tq",
+		NexusServices: []internal.NexusServiceInfo{
+			{Name: "billing", Operations: []string{"charge"}},
+			{Name: "billing", Operations: []string{"refund"}},
+		},
+	}}
+
+	_, err = TemporalWorkers(nil, actDef, nexusHandler, workers, log, temporalClient, nil, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "billing", "should name the offending service")
-	assert.Contains(t, err.Error(), "my-task-queue", "should name the task queue")
+	assert.Contains(t, err.Error(), "billing")
+	assert.Contains(t, err.Error(), "nexus-tq")
 }
 
 func TestTemporalWorkers_MultipleDynamicWorkflows_ReturnsError(t *testing.T) {

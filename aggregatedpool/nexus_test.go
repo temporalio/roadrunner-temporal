@@ -17,6 +17,7 @@ import (
 	"github.com/temporalio/roadrunner-temporal/v6/api"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
 	rrproto "github.com/temporalio/roadrunner-temporal/v6/internal/codec/proto"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/converter"
@@ -240,46 +241,99 @@ func TestNexusErrorFromFailure_NonNexusFailuresPassThrough(t *testing.T) {
 	}
 }
 
-func TestNexusDecodeCancelReply_FailureMapping(t *testing.T) {
+func TestNexusHandler_DecodeStartReply(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
-	codec := rrproto.NewCodec(log, converter.GetDefaultDataConverter())
-	h := NewNexusHandler(codec, nil, log, "default")
+	h := NewNexusHandler(nil, nil, log, "default")
+
+	syncPayload, err := converter.GetDefaultDataConverter().ToPayload("hello")
+	require.NoError(t, err)
 
 	cases := []struct {
-		name        string
-		failure     *failurepb.Failure
-		wantHandler bool
+		name      string
+		msg       *internal.Message
+		wantAsync bool
+		wantToken string
+		wantSync  bool
+		wantLinks int
+		wantErr   bool
 	}{
 		{
-			name:        "handler error returns single HandlerError",
-			failure:     handlerFailure("not found", "NOT_FOUND", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE, nil),
-			wantHandler: true,
+			name: "sync reply with payload and valid link",
+			msg: &internal.Message{
+				Command: &internal.NexusOperationStarted{
+					Async: false,
+					Links: []internal.NexusLink{
+						{URL: "temporal:///namespaces/default/workflows/wf-1/run-1/history", Type: "temporal.api.common.v1.Link.WorkflowEvent"},
+						{URL: "", Type: "ignored"},
+						{URL: "://bad-url", Type: "ignored"},
+					},
+				},
+				Payloads: &commonpb.Payloads{Payloads: []*commonpb.Payload{syncPayload}},
+			},
+			wantSync:  true,
+			wantLinks: 1,
 		},
 		{
-			name:        "operation error on cancel does not return OperationError",
-			failure:     applicationFailure("failed", nexusOperationErrorType, true, nil),
-			wantHandler: false,
+			name: "sync reply with nil payload",
+			msg: &internal.Message{
+				Command: &internal.NexusOperationStarted{Async: false},
+			},
+			wantSync: true,
+		},
+		{
+			name: "async reply with token",
+			msg: &internal.Message{
+				Command: &internal.NexusOperationStarted{Async: true, Token: "tok-123"},
+			},
+			wantAsync: true,
+			wantToken: "tok-123",
+		},
+		{
+			name:    "empty reply returns non-retryable handler error",
+			msg:     &internal.Message{},
+			wantErr: true,
+		},
+		{
+			name:    "unexpected command returns non-retryable handler error",
+			msg:     &internal.Message{Command: &internal.CompleteWorkflow{}},
+			wantErr: true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pl := &payload.Payload{}
-			require.NoError(t, codec.Encode(&internal.Context{}, pl, &internal.Message{
-				ID:      1,
-				Failure: tc.failure,
-			}))
+			ctx := nexus.WithHandlerContext(t.Context(), nexus.HandlerInfo{
+				Service:   "GreetingService",
+				Operation: "greet",
+			})
 
-			err := h.decodeCancelReply(pl)
-			require.Error(t, err)
-
-			_, isOp := errors.AsType[*nexus.OperationError](err)
-			assert.False(t, isOp, "cancel reply must not return *nexus.OperationError")
-
-			if tc.wantHandler {
+			res, err := h.decodeStartReply(ctx, tc.msg)
+			if tc.wantErr {
 				he, ok := errors.AsType[*nexus.HandlerError](err)
+				require.True(t, ok, "expected *nexus.HandlerError, got %T", err)
+				assert.Equal(t, nexus.HandlerErrorTypeInternal, he.Type)
+				assert.Equal(t, nexus.HandlerErrorRetryBehaviorNonRetryable, he.RetryBehavior)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Len(t, nexus.HandlerLinks(ctx), tc.wantLinks)
+
+			if tc.wantAsync {
+				asyncRes, ok := res.(*nexus.HandlerStartOperationResultAsync)
 				require.True(t, ok)
-				assert.NoError(t, he.Cause, "cancel handler error must not double-wrap")
+				assert.Equal(t, tc.wantToken, asyncRes.OperationToken)
+				return
+			}
+
+			if tc.wantSync {
+				syncRes, ok := res.(*nexus.HandlerStartOperationResultSync[converter.RawValue])
+				require.True(t, ok)
+				if tc.msg.Payloads != nil {
+					assert.Equal(t, syncPayload, syncRes.Value.Payload())
+				} else {
+					assert.Nil(t, syncRes.Value.Payload())
+				}
 			}
 		})
 	}
