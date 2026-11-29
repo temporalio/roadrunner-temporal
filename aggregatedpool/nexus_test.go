@@ -20,14 +20,17 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	pb "google.golang.org/protobuf/proto"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 )
 
-func handlerFailure(message, errType string, retry enumspb.NexusHandlerErrorRetryBehavior) *failurepb.Failure {
+func handlerFailure(message, errType string, retry enumspb.NexusHandlerErrorRetryBehavior, cause *failurepb.Failure) *failurepb.Failure {
 	return &failurepb.Failure{
-		Message: message,
+		Message:    message,
+		StackTrace: "Handler.php:42",
+		Cause:      cause,
 		FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{
 			NexusHandlerFailureInfo: &failurepb.NexusHandlerFailureInfo{
 				Type:          errType,
@@ -37,106 +40,247 @@ func handlerFailure(message, errType string, retry enumspb.NexusHandlerErrorRetr
 	}
 }
 
-func applicationFailure(message, errType string) *failurepb.Failure {
+func applicationFailure(message, errType string, nonRetryable bool, cause *failurepb.Failure) *failurepb.Failure {
 	return &failurepb.Failure{
 		Message: message,
+		Cause:   cause,
 		FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
-			ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: errType},
+			ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
+				Type:         errType,
+				NonRetryable: nonRetryable,
+			},
 		},
 	}
 }
 
 func TestNexusErrorFromFailure_HandlerErrors(t *testing.T) {
+	innerCause := applicationFailure("missing field", "InvalidArgument", true, nil)
+
 	cases := []struct {
-		name  string
-		input *failurepb.Failure
-		typ   nexus.HandlerErrorType
-		retry nexus.HandlerErrorRetryBehavior
+		name           string
+		input          *failurepb.Failure
+		typ            nexus.HandlerErrorType
+		retry          nexus.HandlerErrorRetryBehavior
+		retryProto     enumspb.NexusHandlerErrorRetryBehavior
+		wantCauseType  string
+		wantCauseError string
 	}{
 		{
-			name:  "non retryable bad request",
-			input: handlerFailure("payload parsing failed", "BAD_REQUEST", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE),
-			typ:   nexus.HandlerErrorTypeBadRequest,
-			retry: nexus.HandlerErrorRetryBehaviorNonRetryable,
+			name:       "non retryable bad request without cause",
+			input:      handlerFailure("payload parsing failed", "BAD_REQUEST", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE, nil),
+			typ:        nexus.HandlerErrorTypeBadRequest,
+			retry:      nexus.HandlerErrorRetryBehaviorNonRetryable,
+			retryProto: enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE,
 		},
 		{
-			name:  "retryable internal",
-			input: handlerFailure("try again", "INTERNAL", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE),
-			typ:   nexus.HandlerErrorTypeInternal,
-			retry: nexus.HandlerErrorRetryBehaviorRetryable,
+			name:           "non retryable bad request with application cause",
+			input:          handlerFailure("payload parsing failed", "BAD_REQUEST", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE, innerCause),
+			typ:            nexus.HandlerErrorTypeBadRequest,
+			retry:          nexus.HandlerErrorRetryBehaviorNonRetryable,
+			retryProto:     enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE,
+			wantCauseType:  "InvalidArgument",
+			wantCauseError: "missing field",
 		},
 		{
-			name:  "unspecified retry behavior",
-			input: handlerFailure("unavailable", "UNAVAILABLE", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_UNSPECIFIED),
-			typ:   nexus.HandlerErrorTypeUnavailable,
-			retry: nexus.HandlerErrorRetryBehaviorUnspecified,
+			name:       "retryable internal",
+			input:      handlerFailure("try again", "INTERNAL", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE, nil),
+			typ:        nexus.HandlerErrorTypeInternal,
+			retry:      nexus.HandlerErrorRetryBehaviorRetryable,
+			retryProto: enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE,
 		},
 		{
-			name:  "application failure without a nexus type",
-			input: applicationFailure("boom", "RuntimeException"),
-			typ:   nexus.HandlerErrorTypeInternal,
-			retry: nexus.HandlerErrorRetryBehaviorUnspecified,
-		},
-		{
-			name:  "failure without failure info",
-			input: &failurepb.Failure{Message: "nothing to go on"},
-			typ:   nexus.HandlerErrorTypeInternal,
-			retry: nexus.HandlerErrorRetryBehaviorUnspecified,
+			name:       "unspecified retry behavior",
+			input:      handlerFailure("unavailable", "UNAVAILABLE", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_UNSPECIFIED, nil),
+			typ:        nexus.HandlerErrorTypeUnavailable,
+			retry:      nexus.HandlerErrorRetryBehaviorUnspecified,
+			retryProto: enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_UNSPECIFIED,
 		},
 	}
 
+	fc := temporal.GetDefaultFailureConverter()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var he *nexus.HandlerError
-			require.ErrorAs(t, nexusErrorFromFailure(tc.input), &he)
+			err := nexusErrorFromFailure(tc.input)
+
+			he, ok := errors.AsType[*nexus.HandlerError](err)
+			require.True(t, ok, "expected *nexus.HandlerError, got %T", err)
 			assert.Equal(t, tc.typ, he.Type)
 			assert.Equal(t, tc.retry, he.RetryBehavior)
 			assert.Equal(t, tc.input.GetMessage(), he.Message)
-			assert.ErrorContains(t, he.Cause, tc.input.GetMessage())
+			assert.Equal(t, tc.input.GetStackTrace(), he.StackTrace)
+
+			_, nestedHandlerErr := errors.AsType[*nexus.HandlerError](he.Cause)
+			assert.False(t, nestedHandlerErr, "handler error must not wrap another HandlerError")
+
+			roundTripped := fc.ErrorToFailure(err)
+			require.NotNil(t, roundTripped.GetNexusHandlerFailureInfo())
+			assert.Equal(t, string(tc.typ), roundTripped.GetNexusHandlerFailureInfo().GetType())
+			assert.Equal(t, tc.retryProto, roundTripped.GetNexusHandlerFailureInfo().GetRetryBehavior())
+			assert.Equal(t, tc.input.GetMessage(), roundTripped.GetMessage())
+
+			if tc.wantCauseType == "" {
+				assert.NoError(t, he.Cause)
+				assert.Nil(t, roundTripped.GetCause())
+				return
+			}
+
+			appErr, ok := errors.AsType[*temporal.ApplicationError](he.Cause)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantCauseType, appErr.Type())
+			assert.Equal(t, tc.wantCauseError, appErr.Message())
+			require.NotNil(t, roundTripped.GetCause())
+			assert.Nil(t, roundTripped.GetCause().GetNexusHandlerFailureInfo())
+			assert.Equal(t, tc.wantCauseType, roundTripped.GetCause().GetApplicationFailureInfo().GetType())
 		})
 	}
 }
 
 func TestNexusErrorFromFailure_OperationErrors(t *testing.T) {
+	innerCause := applicationFailure("account locked", "DomainError", true, nil)
+
 	cases := []struct {
-		name  string
-		input *failurepb.Failure
-		state nexus.OperationState
+		name           string
+		input          *failurepb.Failure
+		state          nexus.OperationState
+		wantCauseType  string
+		wantCauseError string
 	}{
 		{
-			name:  "canceled failure info",
+			name:  "canceled without cause",
 			input: &failurepb.Failure{Message: "canceled", FailureInfo: &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}}},
 			state: nexus.OperationStateCanceled,
 		},
 		{
-			name:  "operation error type",
-			input: applicationFailure("deliberate failure", nexusOperationErrorType),
+			name:           "canceled with cause",
+			input:          &failurepb.Failure{Message: "canceled", Cause: innerCause, FailureInfo: &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}}},
+			state:          nexus.OperationStateCanceled,
+			wantCauseType:  "DomainError",
+			wantCauseError: "account locked",
+		},
+		{
+			name:  "failed operation error without cause",
+			input: applicationFailure("deliberate failure", nexusOperationErrorType, true, nil),
 			state: nexus.OperationStateFailed,
 		},
 		{
-			name:  "legacy prefixed failed state",
-			input: applicationFailure("deliberate failure", nexusOperationErrorTypePrefix+"failed"),
-			state: nexus.OperationStateFailed,
-		},
-		{
-			name:  "legacy prefixed canceled state",
-			input: applicationFailure("stopped", nexusOperationErrorTypePrefix+"canceled"),
-			state: nexus.OperationStateCanceled,
-		},
-		{
-			name:  "legacy prefixed unknown state coerces to failed",
-			input: applicationFailure("huh", nexusOperationErrorTypePrefix+"running"),
-			state: nexus.OperationStateFailed,
+			name:           "failed operation error with cause",
+			input:          applicationFailure("deliberate failure", nexusOperationErrorType, true, innerCause),
+			state:          nexus.OperationStateFailed,
+			wantCauseType:  "DomainError",
+			wantCauseError: "account locked",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var oe *nexus.OperationError
-			require.ErrorAs(t, nexusErrorFromFailure(tc.input), &oe)
+			err := nexusErrorFromFailure(tc.input)
+
+			oe, ok := errors.AsType[*nexus.OperationError](err)
+			require.True(t, ok, "expected *nexus.OperationError, got %T", err)
 			assert.Equal(t, tc.state, oe.State)
 			assert.Equal(t, tc.input.GetMessage(), oe.Message)
-			assert.ErrorContains(t, oe.Cause, tc.input.GetMessage())
+
+			if tc.wantCauseType == "" {
+				assert.NoError(t, oe.Cause, "operation error without inner cause must not wrap itself")
+				return
+			}
+
+			_, nestedCanceled := errors.AsType[*temporal.CanceledError](oe.Cause)
+			assert.False(t, nestedCanceled, "canceled operation error must not wrap another CanceledError")
+			appErr, ok := errors.AsType[*temporal.ApplicationError](oe.Cause)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantCauseType, appErr.Type())
+			assert.Equal(t, tc.wantCauseError, appErr.Message())
+		})
+	}
+}
+
+func TestNexusErrorFromFailure_NonNexusFailuresPassThrough(t *testing.T) {
+	cases := []struct {
+		name             string
+		input            *failurepb.Failure
+		wantType         string
+		wantNonRetryable bool
+	}{
+		{
+			name:             "non-retryable application failure preserves non-retryable flag",
+			input:            applicationFailure("bad state", "DomainException", true, nil),
+			wantType:         "DomainException",
+			wantNonRetryable: true,
+		},
+		{
+			name:             "retryable application failure",
+			input:            applicationFailure("boom", "RuntimeException", false, nil),
+			wantType:         "RuntimeException",
+			wantNonRetryable: false,
+		},
+		{
+			name:             "failure without failure info",
+			input:            &failurepb.Failure{Message: "nothing to go on"},
+			wantType:         "",
+			wantNonRetryable: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := nexusErrorFromFailure(tc.input)
+
+			_, isHandler := errors.AsType[*nexus.HandlerError](err)
+			assert.False(t, isHandler)
+			_, isOp := errors.AsType[*nexus.OperationError](err)
+			assert.False(t, isOp)
+
+			appErr, ok := errors.AsType[*temporal.ApplicationError](err)
+			require.True(t, ok, "expected *temporal.ApplicationError, got %T", err)
+			assert.Equal(t, tc.input.GetMessage(), appErr.Message())
+			assert.Equal(t, tc.wantType, appErr.Type())
+			assert.Equal(t, tc.wantNonRetryable, appErr.NonRetryable())
+		})
+	}
+}
+
+func TestNexusDecodeCancelReply_FailureMapping(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	codec := rrproto.NewCodec(log, converter.GetDefaultDataConverter())
+	h := NewNexusHandler(codec, nil, log, "default")
+
+	cases := []struct {
+		name        string
+		failure     *failurepb.Failure
+		wantHandler bool
+	}{
+		{
+			name:        "handler error returns single HandlerError",
+			failure:     handlerFailure("not found", "NOT_FOUND", enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE, nil),
+			wantHandler: true,
+		},
+		{
+			name:        "operation error on cancel does not return OperationError",
+			failure:     applicationFailure("failed", nexusOperationErrorType, true, nil),
+			wantHandler: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pl := &payload.Payload{}
+			require.NoError(t, codec.Encode(&internal.Context{}, pl, &internal.Message{
+				ID:      1,
+				Failure: tc.failure,
+			}))
+
+			err := h.decodeCancelReply(pl)
+			require.Error(t, err)
+
+			_, isOp := errors.AsType[*nexus.OperationError](err)
+			assert.False(t, isOp, "cancel reply must not return *nexus.OperationError")
+
+			if tc.wantHandler {
+				he, ok := errors.AsType[*nexus.HandlerError](err)
+				require.True(t, ok)
+				assert.NoError(t, he.Cause, "cancel handler error must not double-wrap")
+			}
 		})
 	}
 }

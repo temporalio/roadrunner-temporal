@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -16,16 +15,12 @@ import (
 	"github.com/temporalio/roadrunner-temporal/v6/api"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
 	commonpb "go.temporal.io/api/common/v1"
-	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 )
-
-// Wire contract with PHP — must match FailureConverter::NEXUS_OPERATION_ERROR_TYPE_PREFIX.
-const nexusOperationErrorTypePrefix = "nexus.OperationError."
 
 // Type Go and Java handlers put on a failed operation error.
 const nexusOperationErrorType = "OperationError"
@@ -256,70 +251,27 @@ func forwardNexusLinks(ctx context.Context, links []internal.NexusLink, log *slo
 	nexus.AddHandlerLinks(ctx, out...)
 }
 
-// Cause holds the original proto via failureHolder so SDK-Go's ErrorToFailure
-// round-trips it back without losing structure (same contract as activity.go).
+// nexusErrorFromFailure converts a Temporal Failure from PHP into the Go SDK
+// error type expected by handleStartOperation.
 func nexusErrorFromFailure(f *failurepb.Failure) error {
-	cause := temporal.GetDefaultFailureConverter().FailureToError(f)
-
-	if nhf := f.GetNexusHandlerFailureInfo(); nhf != nil {
-		return &nexus.HandlerError{
-			Type:          nexus.HandlerErrorType(nhf.GetType()),
-			Message:       f.GetMessage(),
-			RetryBehavior: mapNexusRetryBehavior(nhf.GetRetryBehavior()),
-			Cause:         cause,
-		}
-	}
-
+	fc := temporal.GetDefaultFailureConverter()
 	if f.GetCanceledFailureInfo() != nil {
 		return &nexus.OperationError{
 			State:   nexus.OperationStateCanceled,
 			Message: f.GetMessage(),
-			Cause:   cause,
+			Cause:   fc.FailureToError(f.GetCause()),
 		}
 	}
 
-	if app := f.GetApplicationFailureInfo(); app != nil {
-		if app.GetType() == nexusOperationErrorType {
-			return &nexus.OperationError{
-				State:   nexus.OperationStateFailed,
-				Message: f.GetMessage(),
-				Cause:   cause,
-			}
-		}
-
-		if t := app.GetType(); strings.HasPrefix(t, nexusOperationErrorTypePrefix) {
-			stateStr := strings.TrimPrefix(t, nexusOperationErrorTypePrefix)
-			state := nexus.OperationState(stateStr)
-			// Spec only allows failed/canceled; coerce anything else.
-			if state != nexus.OperationStateFailed && state != nexus.OperationStateCanceled {
-				state = nexus.OperationStateFailed
-			}
-			return &nexus.OperationError{
-				State:   state,
-				Message: f.GetMessage(),
-				Cause:   cause,
-			}
+	if app := f.GetApplicationFailureInfo(); app != nil && app.GetType() == nexusOperationErrorType {
+		return &nexus.OperationError{
+			State:   nexus.OperationStateFailed,
+			Message: f.GetMessage(),
+			Cause:   fc.FailureToError(f.GetCause()),
 		}
 	}
 
-	return &nexus.HandlerError{
-		Type:    nexus.HandlerErrorTypeInternal,
-		Message: f.GetMessage(),
-		Cause:   cause,
-	}
-}
-
-func mapNexusRetryBehavior(b enumspb.NexusHandlerErrorRetryBehavior) nexus.HandlerErrorRetryBehavior {
-	switch b {
-	case enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_RETRYABLE:
-		return nexus.HandlerErrorRetryBehaviorRetryable
-	case enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE:
-		return nexus.HandlerErrorRetryBehaviorNonRetryable
-	case enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_UNSPECIFIED:
-		return nexus.HandlerErrorRetryBehaviorUnspecified
-	default:
-		return nexus.HandlerErrorRetryBehaviorUnspecified
-	}
+	return fc.FailureToError(f)
 }
 
 func (h *NexusHandler) cancelOperation(
@@ -366,7 +318,7 @@ func (h *NexusHandler) decodeCancelReply(r *payload.Payload) error {
 	}
 
 	if out[0].Failure != nil {
-		return nexusErrorFromFailure(out[0].Failure)
+		return temporal.GetDefaultFailureConverter().FailureToError(out[0].Failure)
 	}
 
 	return nil
