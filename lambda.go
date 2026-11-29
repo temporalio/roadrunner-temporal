@@ -86,6 +86,7 @@ func (p *Plugin) startTemporalWorkersLocked(graceful time.Duration) error {
 	workers, err := aggregatedpool.TemporalWorkers(
 		p.getWfDef(),
 		p.getActDef(),
+		aggregatedpool.NewNexusHandler(p.codec, p.actP, p.log, p.config.Namespace),
 		cloneWorkerInfo(p.temporal.workerInfo, graceful),
 		p.log,
 		p.temporal.client,

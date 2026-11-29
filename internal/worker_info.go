@@ -21,6 +21,8 @@ type WorkerInfo struct {
 	Workflows []WorkflowInfo
 	// Activities provided by the worker.
 	Activities []ActivityInfo
+	// NexusServices lists Nexus services provided by the worker.
+	NexusServices []NexusServiceInfo `json:"NexusServices,omitempty"`
 }
 
 // WorkflowInfo describes a single worker workflow.
@@ -42,4 +44,10 @@ type WorkflowInfo struct {
 type ActivityInfo struct {
 	// Name describes public activity name.
 	Name string `json:"name"`
+}
+
+// NexusServiceInfo describes a Nexus service registered on the worker.
+type NexusServiceInfo struct {
+	Name       string   `json:"name"`
+	Operations []string `json:"operations"`
 }

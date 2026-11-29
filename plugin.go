@@ -59,6 +59,7 @@ type temporal struct {
 	rrWorkflowDef atomic.Pointer[aggregatedpool.Workflow]
 	workflows     map[string]*internal.WorkflowInfo
 	activities    map[string]*internal.ActivityInfo
+	nexusServices map[string]*internal.NexusServiceInfo
 	mh            tclient.MetricsHandler
 	tallyCloser   io.Closer
 	tlsCfg        *tls.Config
@@ -68,6 +69,9 @@ type temporal struct {
 
 	interceptors   map[string]api.Interceptor
 	dataConverters map[string]converter.PayloadConverter
+
+	storageDrivers  map[string]api.StorageDriver
+	externalStorage converter.ExternalStorage
 }
 
 type Plugin struct {
@@ -159,9 +163,10 @@ func (p *Plugin) Init(cfg api.Configurer, log Logger, server api.Server) error {
 		}
 	}
 
-	// initialize interceptors and data converters
+	// Initialize interceptors, data converters, and storage drivers.
 	p.temporal.interceptors = make(map[string]api.Interceptor)
 	p.temporal.dataConverters = make(map[string]converter.PayloadConverter)
+	p.temporal.storageDrivers = make(map[string]api.StorageDriver)
 
 	return nil
 }
@@ -173,7 +178,13 @@ func (p *Plugin) Serve() chan error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	err := p.initPool()
+	err := p.initExternalStorage()
+	if err != nil {
+		errCh <- errors.E(op, err)
+		return errCh
+	}
+
+	err = p.initPool()
 	if err != nil {
 		errCh <- errors.E(op, err)
 		return errCh
@@ -364,13 +375,13 @@ func (p *Plugin) Reset() error {
 		return err
 	}
 
-	return p.startWorkers(p.getWfDef(), p.getActDef(), wi)
+	return p.startWorkers(p.getWfDef(), p.getActDef(), aggregatedpool.NewNexusHandler(p.codec, p.actP, p.log, p.config.Namespace), wi)
 }
 
 // startWorkers creates and starts the Temporal workers from the worker info.
 // The caller must hold p.mu.
-func (p *Plugin) startWorkers(wfDef *aggregatedpool.Workflow, actDef *aggregatedpool.Activity, wi []*internal.WorkerInfo) error {
-	workers, err := aggregatedpool.TemporalWorkers(wfDef, actDef, wi, p.log, p.temporal.client, p.temporal.interceptors, p.config.Interceptors)
+func (p *Plugin) startWorkers(wfDef *aggregatedpool.Workflow, actDef *aggregatedpool.Activity, nexusHandler *aggregatedpool.NexusHandler, wi []*internal.WorkerInfo) error {
+	workers, err := aggregatedpool.TemporalWorkers(wfDef, actDef, nexusHandler, wi, p.log, p.temporal.client, p.temporal.interceptors, p.config.Interceptors)
 	if err != nil {
 		return err
 	}
@@ -385,11 +396,12 @@ func (p *Plugin) startWorkers(wfDef *aggregatedpool.Workflow, actDef *aggregated
 	p.temporal.workers = workers
 	p.temporal.activities = ActivitiesInfo(wi)
 	p.temporal.workflows = WorkflowsInfo(wi)
+	p.temporal.nexusServices = NexusServicesInfo(wi)
 
 	return nil
 }
 
-// Collects registers dependency injection collectors for Temporal worker interceptors and custom payload converters.
+// Collects registers dependency injection collectors for worker interceptors, payload converters, and storage drivers.
 func (p *Plugin) Collects() []*dep.In {
 	return []*dep.In{
 		dep.Fits(func(pp any) {
@@ -414,6 +426,17 @@ func (p *Plugin) Collects() []*dep.In {
 			p.temporal.dataConverters[pc.Encoding()] = pc
 			p.mu.Unlock()
 		}, (*converter.PayloadConverter)(nil)),
+		dep.Fits(func(pp any) {
+			sd := pp.(api.StorageDriver)
+			p.mu.Lock()
+			if _, exists := p.temporal.storageDrivers[sd.Name()]; exists {
+				p.log.Warn("storage driver with this name is already registered, overwriting",
+					"name", sd.Name(),
+				)
+			}
+			p.temporal.storageDrivers[sd.Name()] = sd
+			p.mu.Unlock()
+		}, (*api.StorageDriver)(nil)),
 	}
 }
 

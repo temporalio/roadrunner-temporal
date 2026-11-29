@@ -1,9 +1,9 @@
 package aggregatedpool
 
 import (
-	"testing"
-
+	"context"
 	"log/slog"
+	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -13,6 +13,9 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	sdkinterceptor "go.temporal.io/sdk/interceptor"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 )
 
 // mockPayloadConverter implements converter.PayloadConverter for testing.
@@ -268,6 +271,60 @@ func TestRegisterWorkflow_NonStringPanic_Handled(t *testing.T) {
 	assert.Contains(t, err.Error(), "42", "should preserve a non-string panic value")
 }
 
+func TestCreateNexusService_InvalidOperations(t *testing.T) {
+	h := &NexusHandler{}
+
+	cases := []struct {
+		name       string
+		operations []string
+		wantErr    string
+	}{
+		{
+			name:       "duplicate operation name",
+			operations: []string{"charge", "charge"},
+			wantErr:    "duplicate operations: charge",
+		},
+		{
+			name:       "empty operation name",
+			operations: []string{""},
+			wantErr:    "no name",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := h.CreateNexusService("my-task-queue", "billing", tc.operations)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "billing")
+			assert.Contains(t, err.Error(), "my-task-queue")
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestTemporalWorkers_DuplicateNexusService_ReturnsError(t *testing.T) {
+	temporalClient, err := client.NewLazyClient(client.Options{})
+	require.NoError(t, err)
+	t.Cleanup(temporalClient.Close)
+
+	log := slog.New(slog.DiscardHandler)
+	actDef := NewActivityDefinition(nil, nil, log, false)
+	nexusHandler := NewNexusHandler(nil, nil, log, "default")
+
+	workers := []*internal.WorkerInfo{{
+		TaskQueue: "nexus-tq",
+		NexusServices: []internal.NexusServiceInfo{
+			{Name: "billing", Operations: []string{"charge"}},
+			{Name: "billing", Operations: []string{"refund"}},
+		},
+	}}
+
+	_, err = TemporalWorkers(nil, actDef, nexusHandler, workers, log, temporalClient, nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "billing")
+	assert.Contains(t, err.Error(), "nexus-tq")
+}
+
 func TestTemporalWorkers_MultipleDynamicWorkflows_ReturnsError(t *testing.T) {
 	temporalClient, err := client.NewLazyClient(client.Options{})
 	require.NoError(t, err)
@@ -281,10 +338,138 @@ func TestTemporalWorkers_MultipleDynamicWorkflows_ReturnsError(t *testing.T) {
 		},
 	}}
 
-	_, err = TemporalWorkers(nil, nil, workers, slog.New(slog.DiscardHandler), temporalClient, nil, nil)
+	_, err = TemporalWorkers(nil, nil, nil, workers, slog.New(slog.DiscardHandler), temporalClient, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "multiple dynamic workflows")
 	assert.Contains(t, err.Error(), "default")
+}
+
+func TestTemporalWorkers_DynamicWorkflowVersioning(t *testing.T) {
+	version := worker.WorkerDeploymentVersion{DeploymentName: "foo", BuildID: "baz"}
+
+	cases := []struct {
+		name           string
+		deploymentOpts worker.DeploymentOptions
+		behavior       workflow.VersioningBehavior
+		wantErr        string
+		wantCallback   bool
+		wantBehavior   workflow.VersioningBehavior
+	}{
+		{
+			name: "pinned behavior with versioning enabled",
+			deploymentOpts: worker.DeploymentOptions{
+				UseVersioning: true,
+				Version:       version,
+			},
+			behavior:     workflow.VersioningBehaviorPinned,
+			wantCallback: true,
+			wantBehavior: workflow.VersioningBehaviorPinned,
+		},
+		{
+			name: "auto-upgrade behavior with versioning enabled",
+			deploymentOpts: worker.DeploymentOptions{
+				UseVersioning: true,
+				Version:       version,
+			},
+			behavior:     workflow.VersioningBehaviorAutoUpgrade,
+			wantCallback: true,
+			wantBehavior: workflow.VersioningBehaviorAutoUpgrade,
+		},
+		{
+			name: "pinned behavior overrides worker default",
+			deploymentOpts: worker.DeploymentOptions{
+				UseVersioning:             true,
+				Version:                   version,
+				DefaultVersioningBehavior: workflow.VersioningBehaviorAutoUpgrade,
+			},
+			behavior:     workflow.VersioningBehaviorPinned,
+			wantCallback: true,
+			wantBehavior: workflow.VersioningBehaviorPinned,
+		},
+		{
+			name: "unspecified behavior uses worker default",
+			deploymentOpts: worker.DeploymentOptions{
+				UseVersioning:             true,
+				Version:                   version,
+				DefaultVersioningBehavior: workflow.VersioningBehaviorAutoUpgrade,
+			},
+			behavior:     workflow.VersioningBehaviorUnspecified,
+			wantCallback: false,
+		},
+		{
+			name: "unspecified behavior without worker default returns error",
+			deploymentOpts: worker.DeploymentOptions{
+				UseVersioning: true,
+				Version:       version,
+			},
+			behavior: workflow.VersioningBehaviorUnspecified,
+			wantErr:  `temporal_register_workflow: workflow "Dynamic" on task queue "default" has no versioning behavior set while worker versioning is enabled; set a VersioningBehavior on the workflow or a DefaultVersioningBehavior on the worker`,
+		},
+		{
+			name: "unspecified behavior with versioning disabled",
+			deploymentOpts: worker.DeploymentOptions{
+				UseVersioning: false,
+			},
+			behavior:     workflow.VersioningBehaviorUnspecified,
+			wantCallback: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			temporalClient, err := client.NewLazyClient(client.Options{})
+			require.NoError(t, err)
+			t.Cleanup(temporalClient.Close)
+
+			var registered bool
+			var gotOpts workflow.DynamicRegisterOptions
+
+			capturePlugin, err := temporal.NewSimplePlugin(temporal.SimplePluginOptions{
+				Name: "test-capture-dynamic-workflow",
+				ConfigureWorker: func(_ context.Context, opts worker.PluginConfigureWorkerOptions) error {
+					opts.WorkerRegistryOptions.OnRegisterDynamicWorkflow = func(_ any, regOpts workflow.DynamicRegisterOptions) {
+						registered = true
+						gotOpts = regOpts
+					}
+					return nil
+				},
+			})
+			require.NoError(t, err)
+
+			workers := []*internal.WorkerInfo{{
+				TaskQueue: "default",
+				Options: worker.Options{
+					DeploymentOptions: tc.deploymentOpts,
+					Plugins:           []worker.Plugin{capturePlugin},
+				},
+				Workflows: []internal.WorkflowInfo{
+					{Name: "Dynamic", Dynamic: true, VersioningBehavior: tc.behavior},
+				},
+			}}
+
+			_, err = TemporalWorkers(nil, &Activity{disableActivityWorkers: true}, nil, workers, slog.New(slog.DiscardHandler), temporalClient, nil, nil)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.False(t, registered)
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, registered)
+
+			if !tc.wantCallback {
+				assert.Nil(t, gotOpts.LoadDynamicRuntimeOptions)
+				return
+			}
+
+			require.NotNil(t, gotOpts.LoadDynamicRuntimeOptions)
+			runtimeOpts, err := gotOpts.LoadDynamicRuntimeOptions(workflow.LoadDynamicRuntimeOptionsDetails{
+				WorkflowType: workflow.Type{Name: "AnyDynamicWorkflow"},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBehavior, runtimeOpts.VersioningBehavior)
+		})
+	}
 }
 
 func TestResolveDataConverters_DuplicateEncodings(t *testing.T) {
