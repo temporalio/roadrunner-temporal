@@ -18,6 +18,7 @@ type Config struct {
 	Interceptors           []string     `mapstructure:"interceptors"`
 	DataConverters         []string     `mapstructure:"data_converters"`
 	DisableActivityWorkers bool         `mapstructure:"disable_activity_workers"`
+	Lambda                 Lambda       `mapstructure:"lambda"`
 
 	Address   string `mapstructure:"address"`
 	Namespace string `mapstructure:"namespace"`
@@ -91,6 +92,45 @@ type TLS struct {
 	UseH2C     bool           `mapstructure:"use_h2c"`
 	// auth type
 	auth tls.ClientAuthType
+}
+
+type Lambda struct {
+	ShutdownBuffer  time.Duration `mapstructure:"shutdown_buffer"`
+	GracefulTimeout time.Duration `mapstructure:"graceful_timeout"`
+}
+
+const (
+	defaultLambdaGracefulTimeout = 5 * time.Second
+	lambdaResponseReserve        = time.Second
+)
+
+func (l *Lambda) InitDefaults() error {
+	const op = errors.Op("init_defaults_temporal_lambda")
+
+	if l.GracefulTimeout < 0 {
+		return errors.E(op, errors.Str("temporal.lambda.graceful_timeout must not be negative"))
+	}
+
+	if l.ShutdownBuffer < 0 {
+		return errors.E(op, errors.Str("temporal.lambda.shutdown_buffer must not be negative"))
+	}
+
+	if l.GracefulTimeout == 0 {
+		l.GracefulTimeout = defaultLambdaGracefulTimeout
+	}
+
+	if l.ShutdownBuffer == 0 {
+		l.ShutdownBuffer = l.GracefulTimeout + lambdaResponseReserve
+	}
+
+	if l.ShutdownBuffer <= l.GracefulTimeout {
+		return errors.E(op, errors.Errorf(
+			"temporal.lambda.shutdown_buffer (%s) must exceed temporal.lambda.graceful_timeout (%s) to leave room for the Runtime API response",
+			l.ShutdownBuffer, l.GracefulTimeout,
+		))
+	}
+
+	return nil
 }
 
 func (c *Config) InitDefault() error {
@@ -248,6 +288,10 @@ func (c *Config) InitDefault() error {
 			}
 			seen[encoding] = struct{}{}
 		}
+	}
+
+	if err := c.Lambda.InitDefaults(); err != nil {
+		return errors.E(op, err)
 	}
 
 	return nil
