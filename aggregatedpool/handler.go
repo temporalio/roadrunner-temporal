@@ -89,7 +89,10 @@ func (wp *Workflow) handleUpdate(name string, id string, input *commonpb.Payload
 // schedule cancel command
 func (wp *Workflow) handleCancel() {
 	wp.mq.PushCommand(
-		internal.CancelWorkflow{RunID: wp.env.WorkflowInfo().WorkflowExecution.RunID},
+		internal.CancelWorkflow{
+			RunID: wp.env.WorkflowInfo().WorkflowExecution.RunID,
+			Cause: wp.env.GetCancellationReason(),
+		},
 		nil,
 		wp.header,
 		wp.getWorkflowWorkerPid(),
@@ -460,7 +463,7 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 			command.Namespace,
 			command.WorkflowID,
 			command.RunID,
-			"",
+			command.Reason,
 			nil,
 			wp.createCallback(msg.ID, "CancelExternalWorkflow"),
 		)
