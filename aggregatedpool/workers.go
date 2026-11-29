@@ -173,10 +173,12 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandle
 					)
 				}
 
+				// Set LoadDynamicRuntimeOptions only when a behavior is declared.
+				// A callback that returns VersioningBehaviorUnspecified overrides DefaultVersioningBehavior in the Temporal Go SDK.
 				options := workflow.DynamicRegisterOptions{}
-				if wf.VersioningBehavior != workflow.VersioningBehaviorUnspecified {
+				if behavior := wf.VersioningBehavior; behavior != workflow.VersioningBehaviorUnspecified {
 					options.LoadDynamicRuntimeOptions = func(workflow.LoadDynamicRuntimeOptionsDetails) (workflow.DynamicRuntimeOptions, error) {
-						return workflow.DynamicRuntimeOptions{VersioningBehavior: wf.VersioningBehavior}, nil
+						return workflow.DynamicRuntimeOptions{VersioningBehavior: behavior}, nil
 					}
 				}
 
@@ -188,7 +190,7 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandle
 				}
 				dynamicWorkflowRegistered = true
 
-				log.Debug("dynamic workflow registered", tq, workerInfo.TaskQueue, "workflow name", wf.Name)
+				log.Debug("dynamic workflow registered", tq, workerInfo.TaskQueue, "workflow name", wf.Name, "versioning_behavior", int(wf.VersioningBehavior))
 
 				continue
 			}
