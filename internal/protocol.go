@@ -49,10 +49,9 @@ const (
 	cancelCommand = "Cancel"
 	panicCommand  = "Panic"
 
-	// Nexus commands: Go → PHP (handler side)
-	invokeNexusOperationCommand       = "InvokeNexusOperation"
-	cancelNexusOperationCommand       = "CancelNexusOperation"
-	cancelNexusOperationMethodCommand = "CancelNexusOperationMethod"
+	// Nexus commands: Go -> PHP (handler side)
+	invokeNexusOperationCommand = "InvokeNexusOperation"
+	cancelNexusOperationCommand = "CancelNexusOperation"
 
 	// Nexus commands: PHP → Go (caller side from workflow)
 	executeNexusOperationCommand    = "ExecuteNexusOperation"
@@ -359,7 +358,7 @@ type NexusLink struct {
 	Type string `json:"type"`
 }
 
-// InvokeNexusOperation: Go → PHP, handler-side Nexus task dispatch.
+// InvokeNexusOperation: Go -> PHP, handler-side Nexus task dispatch.
 type InvokeNexusOperation struct {
 	Service         string            `json:"service"`
 	Operation       string            `json:"operation"`
@@ -370,18 +369,9 @@ type InvokeNexusOperation struct {
 	CallbackHeaders map[string]string `json:"callbackHeaders,omitempty"`
 	Headers         map[string]string `json:"headers,omitempty"`
 	Links           []NexusLink       `json:"links,omitempty"`
-	// InvocationID correlates with CancelNexusOperationMethod.
-	InvocationID uint64 `json:"invocationId"`
 }
 
-// CancelNexusOperationMethod cooperatively stops an in-flight handler method
-// (distinct from CancelNexusOperation, which targets the business operation).
-type CancelNexusOperationMethod struct {
-	InvocationID uint64 `json:"invocationId"` // matches InvokeNexusOperation.InvocationID
-	Reason       string `json:"reason,omitempty"`
-}
-
-// CancelNexusOperation: Go → PHP, cancel an async business operation by token.
+// CancelNexusOperation: Go -> PHP, cancel an async business operation by token.
 type CancelNexusOperation struct {
 	Service        string `json:"service"`
 	Operation      string `json:"operation"`
@@ -560,8 +550,6 @@ func CommandName(cmd any) (string, error) {
 		return invokeNexusOperationCommand, nil
 	case CancelNexusOperation, *CancelNexusOperation:
 		return cancelNexusOperationCommand, nil
-	case CancelNexusOperationMethod, *CancelNexusOperationMethod:
-		return cancelNexusOperationMethodCommand, nil
 	case ExecuteNexusOperation, *ExecuteNexusOperation:
 		return executeNexusOperationCommand, nil
 	case GetNexusOperationStarted, *GetNexusOperationStarted:
@@ -666,9 +654,6 @@ func InitCommand(name string) (any, error) {
 
 	case cancelNexusOperationCommand:
 		return &CancelNexusOperation{}, nil
-
-	case cancelNexusOperationMethodCommand:
-		return &CancelNexusOperationMethod{}, nil
 
 	case executeNexusOperationCommand:
 		return &ExecuteNexusOperation{}, nil

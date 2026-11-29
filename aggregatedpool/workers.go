@@ -218,9 +218,6 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandle
 			log.Debug("activity registered", tq, workerInfo.TaskQueue, "workflow name", activity.Name)
 		}
 		if nexusHandler != nil && len(wi[i].NexusServices) > 0 {
-			// Cooperative method-cancel is always wired: every PHP-SDK that
-			// ships Nexus services also handles CancelNexusOperationMethod
-			// (both arrived in the same release).
 			for _, ns := range wi[i].NexusServices {
 				err := registerNexusService(func() {
 					wrk.RegisterNexusService(nexusHandler.CreateNexusService(wi[i].TaskQueue, ns.Name, ns.Operations))

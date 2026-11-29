@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"log/slog"
 
@@ -31,24 +30,14 @@ const nexusOperationErrorTypePrefix = "nexus.OperationError."
 // Type Go and Java handlers put on a failed operation error.
 const nexusOperationErrorType = "OperationError"
 
-// Timeout for the fire-and-forget CancelNexusOperationMethod RPC.
-const nexusCancelMethodTimeout = 5 * time.Second
-
 // NexusHandler forwards handler-side Nexus Start/Cancel to PHP via the activity pool.
 type NexusHandler struct {
 	codec     api.Codec
 	pool      api.Pool
 	log       *slog.Logger
 	namespace string
-	// seqID is the wire envelope ID; invocationSeq is the InvocationID seen by
-	// PHP and used by CancelNexusOperationMethod. Kept separate so wire format
-	// can evolve without touching cooperative-cancel semantics.
-	seqID         uint64
-	invocationSeq uint64
-	pldPool       *sync.Pool
-	// inFlight gates CancelNexusOperationMethod emission so we don't race a
-	// cancel past Start completion.
-	inFlight sync.Map
+	seqID     uint64
+	pldPool   *sync.Pool
 }
 
 func NewNexusHandler(codec api.Codec, pool api.Pool, log *slog.Logger, namespace string) *NexusHandler {
@@ -113,7 +102,6 @@ func (h *NexusHandler) startOperation(
 
 	links := nexusLinksToInternal(options.Links)
 
-	invocationID := atomic.AddUint64(&h.invocationSeq, 1)
 	msg := &internal.Message{
 		ID: atomic.AddUint64(&h.seqID, 1),
 		Command: internal.InvokeNexusOperation{
@@ -126,23 +114,12 @@ func (h *NexusHandler) startOperation(
 			CallbackHeaders: maps.Clone(options.CallbackHeader),
 			Headers:         maps.Clone(options.Header),
 			Links:           links,
-			InvocationID:    invocationID,
 		},
 	}
 
 	if input != nil {
 		msg.Payloads = &commonpb.Payloads{Payloads: []*commonpb.Payload{input}}
 	}
-
-	// Watch ctx cancellation during Start; emit method cancel to PHP. The inFlight-before-done
-	// ordering only shrinks the stale-observe window; a stale cancel is harmless (best-effort).
-	h.inFlight.Store(invocationID, struct{}{})
-	done := make(chan struct{})
-	defer func() {
-		h.inFlight.Delete(invocationID)
-		close(done)
-	}()
-	go h.watchForMethodCancel(ctx, invocationID, done)
 
 	r, err := h.roundTrip(ctx, taskQueue, msg, "nexus request")
 	if err != nil {
@@ -409,57 +386,6 @@ func newNexusHandlerError(typ nexus.HandlerErrorType, retry nexus.HandlerErrorRe
 		Message:       full,
 		RetryBehavior: retry,
 		Cause:         cause,
-	}
-}
-
-// watchForMethodCancel: one goroutine per in-flight invocation; emits cancel on ctx.Done.
-func (h *NexusHandler) watchForMethodCancel(ctx context.Context, invocationID uint64, done <-chan struct{}) {
-	select {
-	case <-ctx.Done():
-		if _, ok := h.inFlight.Load(invocationID); !ok {
-			return
-		}
-		h.sendCancelMethod(invocationID, ctx.Err().Error())
-	case <-done:
-	}
-}
-
-// sendCancelMethod is fire-and-forget; failures are logged and swallowed.
-func (h *NexusHandler) sendCancelMethod(invocationID uint64, reason string) {
-	msg := &internal.Message{
-		ID: atomic.AddUint64(&h.seqID, 1),
-		Command: internal.CancelNexusOperationMethod{
-			InvocationID: invocationID,
-			Reason:       reason,
-		},
-	}
-
-	pl := h.getPld()
-	defer h.putPld(pl)
-
-	if err := h.codec.Encode(&internal.Context{}, pl, msg); err != nil {
-		h.log.Warn("nexus cancel method encode failed", "invocationID", invocationID, "error", err)
-		return
-	}
-
-	// Original ctx is already canceled; use a fresh one with timeout so we don't
-	// hang forever if the pool is shutting down.
-	ctx, cancel := context.WithTimeout(context.Background(), nexusCancelMethodTimeout)
-	defer cancel()
-	ch := make(chan struct{}, 1)
-	result, err := h.pool.Exec(ctx, pl, ch)
-	if err != nil {
-		h.log.Warn("nexus cancel method exec failed", "invocationID", invocationID, "error", err)
-		return
-	}
-
-	select {
-	case pld := <-result:
-		if pld != nil && pld.Error() != nil {
-			h.log.Warn("nexus method cancel delivery failed", "invocationID", invocationID, "error", pld.Error())
-		}
-	case <-ctx.Done():
-		h.log.Warn("nexus method cancel delivery failed", "invocationID", invocationID, "error", ctx.Err())
 	}
 }
 
