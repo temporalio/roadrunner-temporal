@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -157,6 +159,63 @@ func TestNewS3StorageDriver_UsesLimiterAndNamespace(t *testing.T) {
 	require.Len(t, out, 1)
 	assert.Equal(t, int64(1), retrieveLimiter.calls.Load())
 	assert.Equal(t, input.GetData(), out[0].GetData())
+}
+
+func TestNewS3StorageDriver_EndpointDoesNotOverrideSTS(t *testing.T) {
+	s3Srv := newMemoryS3Server(t)
+
+	var stsCalls atomic.Int64
+	stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stsCalls.Add(1)
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = io.WriteString(w, `<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <Credentials>
+      <AccessKeyId>AKIAIOSFODNN7EXAMPLE</AccessKeyId>
+      <SecretAccessKey>wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY</SecretAccessKey>
+      <SessionToken>session-token</SessionToken>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleWithWebIdentityResult>
+</AssumeRoleWithWebIdentityResponse>`)
+	}))
+	t.Cleanup(stsSrv.Close)
+
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("dummy-jwt-token"), 0o600))
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "missing-config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "missing-creds"))
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_DEFAULTS_MODE", "")
+	t.Setenv("AWS_ENDPOINT_URL", "")
+	t.Setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", tokenPath)
+	t.Setenv("AWS_ENDPOINT_URL_STS", stsSrv.URL)
+
+	driver, err := newS3StorageDriver(&S3Storage{
+		Bucket:         "payloads",
+		Region:         "us-east-1",
+		Endpoint:       s3Srv.URL,
+		ForcePathStyle: true,
+	})
+	require.NoError(t, err)
+
+	input := &commonpb.Payload{
+		Metadata: map[string][]byte{"encoding": []byte("json/plain")},
+		Data:     []byte(`"sts-scoped"`),
+	}
+
+	claims, err := driver.Store(converter.StorageDriverStoreContext{
+		Context:   t.Context(),
+		Namespace: "default",
+	}, []*commonpb.Payload{input})
+	require.NoError(t, err)
+	require.Len(t, claims, 1)
+	assert.Equal(t, int64(1), stsCalls.Load())
 }
 
 type recordingLimiter[T any] struct {

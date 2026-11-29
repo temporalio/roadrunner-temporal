@@ -40,9 +40,6 @@ func newS3StorageDriver(cfg *S3Storage) (converter.StorageDriver, error) {
 	if cfg.Key != "" && cfg.Secret != "" {
 		opts = append(opts, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.Key, cfg.Secret, "")))
 	}
-	if cfg.Endpoint != "" {
-		opts = append(opts, awsconfig.WithBaseEndpoint(cfg.Endpoint))
-	}
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
 	if err != nil {
@@ -54,6 +51,10 @@ func newS3StorageDriver(cfg *S3Storage) (converter.StorageDriver, error) {
 
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.UsePathStyle = cfg.ForcePathStyle
+		if cfg.Endpoint != "" {
+			// Set the endpoint on the S3 client so STS and SSO credential calls keep default AWS endpoints.
+			o.BaseEndpoint = new(cfg.Endpoint)
+		}
 	})
 
 	driver, err := s3driver.NewDriver(s3driver.Options{
