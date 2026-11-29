@@ -499,6 +499,88 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 			return errors.E(op, err)
 		}
 
+	case *internal.ExecuteNexusOperation:
+		wp.log.Debug("nexus operation request",
+			"ID", msg.ID,
+			"endpoint", command.Endpoint,
+			"service", command.Service,
+			"operation", command.Operation,
+		)
+
+		params, err := command.NexusOperationParams(msg.Payloads)
+		if err != nil {
+			return errors.E(op, err)
+		}
+
+		var inlineErr error
+		completionCb := wp.createCallback(msg.ID, "ExecuteNexusOperation")
+		startedCb := func(token string, err error) {
+			if wp.deliverInline() {
+				wp.nexusStarted.Push(msg.ID, token, err)
+				return
+			}
+			wp.callbacks = append(wp.callbacks, func() {
+				wp.nexusStarted.Push(msg.ID, token, err)
+			})
+		}
+
+		nexusSeq := wp.env.ExecuteNexusOperation(
+			params,
+			func(result *commonpb.Payload, err error) {
+				if err != nil {
+					inlineErr = err
+				}
+				payloads := &commonpb.Payloads{}
+				if result != nil {
+					payloads.Payloads = []*commonpb.Payload{result}
+				}
+				completionCb(payloads, err)
+			},
+			startedCb,
+		)
+
+		// ExecuteNexusOperation returns 0 when metadata encoding fails and runs the completion callback inline.
+		if nexusSeq == 0 {
+			if inlineErr != nil {
+				wp.nexusStarted.Push(msg.ID, "", inlineErr)
+			}
+			break
+		}
+
+		cancelType := workflow.NexusOperationCancellationType(command.Options.CancellationType)
+		wp.canceller.Register(msg.ID, func() error {
+			if cancelType == workflow.NexusOperationCancellationTypeAbandon {
+				wp.log.Debug("abandon nexus operation request", "seq", nexusSeq)
+				wp.env.AbandonNexusOperation(nexusSeq)
+				return nil
+			}
+			wp.log.Debug("cancel nexus operation request", "seq", nexusSeq)
+			wp.env.RequestCancelNexusOperation(nexusSeq)
+			return nil
+		})
+
+	case *internal.GetNexusOperationStarted:
+		wp.log.Debug("get nexus operation started", "ID", msg.ID, "startID", command.ID)
+
+		// Discard the entry after consumption so a fast operation stays available until PHP requests it.
+		wp.nexusStarted.Listen(command.ID, func(token string, err error) {
+			defer wp.nexusStarted.Discard(command.ID)
+			wp.pendingFlush = true
+			if err != nil {
+				wp.mq.PushError(msg.ID, temporal.GetDefaultFailureConverter().ErrorToFailure(err), wp.getWorkflowWorkerPid())
+				return
+			}
+			payloads, convErr := wp.env.GetDataConverter().ToPayloads(internal.NexusStartEnvelope{
+				Async: token != "",
+				Token: token,
+			})
+			if convErr != nil {
+				wp.mq.PushError(msg.ID, temporal.GetDefaultFailureConverter().ErrorToFailure(convErr), wp.getWorkflowWorkerPid())
+				return
+			}
+			wp.mq.PushResponse(msg.ID, payloads, wp.getWorkflowWorkerPid())
+		})
+
 	default:
 		return errors.E(op, errors.Str("undefined command"))
 	}
@@ -523,7 +605,7 @@ func (wp *Workflow) createLocalActivityCallback(id uint64) bindings.LocalActivit
 
 	return func(lar *bindings.LocalActivityResultWrapper) {
 		// timer cancel callback can happen inside the loop
-		if atomic.LoadUint32(&wp.inLoop) == 1 {
+		if wp.deliverInline() {
 			wp.log.Debug("calling local activity callback IN LOOP", "ID", id)
 			callback(lar)
 			return
@@ -554,7 +636,7 @@ func (wp *Workflow) createCallback(id uint64, t string) bindings.ResultHandler {
 
 	return func(result *commonpb.Payloads, err error) {
 		// timer cancel callback can happen inside the loop
-		if atomic.LoadUint32(&wp.inLoop) == 1 {
+		if wp.deliverInline() {
 			wp.log.Debug("calling callback IN LOOP", "ID", id, "type", t)
 			callback(result, err)
 			return
@@ -623,6 +705,7 @@ func (wp *Workflow) flushQueue() error {
 		return err
 	}
 	wp.mq.Flush()
+	wp.pendingFlush = false
 	wp.pipeline = append(wp.pipeline, msgs...)
 
 	return nil

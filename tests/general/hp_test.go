@@ -49,6 +49,10 @@ func Test_VerifyRegistrationProto(t *testing.T) {
 	assert.Contains(t, activities, "HeartBeatActivity.doSomething")
 
 	assert.Contains(t, activities, "SimpleActivity.lower")
+
+	nexusServices := helpers.GetNexusServices(t)
+	assert.Empty(t, nexusServices)
+
 	stopCh <- struct{}{}
 	wg.Wait()
 }

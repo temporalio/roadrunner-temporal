@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"strings"
 	"time"
 
 	"github.com/roadrunner-server/errors"
@@ -48,6 +49,17 @@ const (
 
 	cancelCommand = "Cancel"
 	panicCommand  = "Panic"
+
+	// Handler-side Nexus commands sent from Go to PHP.
+	invokeNexusOperationCommand = "InvokeNexusOperation"
+	cancelNexusOperationCommand = "CancelNexusOperation"
+
+	// Caller-side Nexus commands sent from PHP to Go.
+	executeNexusOperationCommand    = "ExecuteNexusOperation"
+	getNexusOperationStartedCommand = "GetNexusOperationStarted"
+
+	// Handler-side Nexus reply command sent from PHP to Go.
+	nexusOperationStartedCommand = "NexusOperationStarted"
 )
 
 type TypedSearchAttributeType string
@@ -343,6 +355,114 @@ type Panic struct {
 	Message string `json:"message"`
 }
 
+// NexusLink is the JSON wire format for nexus.Link.
+type NexusLink struct {
+	URL  string `json:"url"`
+	Type string `json:"type"`
+}
+
+// InvokeNexusOperation starts a Nexus operation on a PHP worker.
+type InvokeNexusOperation struct {
+	Service         string            `json:"service"`
+	Operation       string            `json:"operation"`
+	Namespace       string            `json:"namespace,omitempty"`
+	TaskQueue       string            `json:"taskQueue,omitempty"`
+	RequestID       string            `json:"requestId"`
+	Callback        string            `json:"callback,omitempty"`
+	CallbackHeaders map[string]string `json:"callbackHeaders,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	Links           []NexusLink       `json:"links,omitempty"`
+}
+
+// CancelNexusOperation cancels an async Nexus operation on a PHP worker.
+type CancelNexusOperation struct {
+	Service        string `json:"service"`
+	Operation      string `json:"operation"`
+	Namespace      string `json:"namespace,omitempty"`
+	TaskQueue      string `json:"taskQueue,omitempty"`
+	OperationToken string `json:"operationToken"`
+	// Headers holds the HTTP headers from the caller cancel request.
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// NexusOperationStarted carries a successful handler reply from PHP.
+// Sync replies set Async to false and put the result in Message.Payloads.
+// Async replies set Async to true and put the operation token in Token.
+type NexusOperationStarted struct {
+	Async bool        `json:"async"`
+	Token string      `json:"token,omitempty"`
+	Links []NexusLink `json:"links,omitempty"`
+}
+
+// NexusOperationOptions holds workflow options for ExecuteNexusOperation.
+type NexusOperationOptions struct {
+	// ScheduleToCloseTimeout uses nanoseconds to match PHP DateIntervalType encoding.
+	ScheduleToCloseTimeout time.Duration `json:"scheduleToCloseTimeout,omitzero"`
+	// ScheduleToStartTimeout limits wait time before a handler starts the operation. Requires Temporal Server 1.31.0 or later.
+	ScheduleToStartTimeout time.Duration `json:"scheduleToStartTimeout,omitzero"`
+	// StartToCloseTimeout limits run time for an async operation after start. Requires Temporal Server 1.31.0 or later.
+	StartToCloseTimeout time.Duration `json:"startToCloseTimeout,omitzero"`
+	// CancellationType: 0=Unspecified, 1=Abandon, 2=TryCancel, 3=WaitRequested, 4=WaitCompleted.
+	CancellationType int `json:"cancellationType,omitzero"`
+	// Summary sets a single-line description in command user metadata.
+	Summary string `json:"summary,omitempty"`
+}
+
+// NexusStartEnvelope is the response payload for GetNexusOperationStarted.
+type NexusStartEnvelope struct {
+	Async bool   `json:"async"`
+	Token string `json:"token,omitempty"`
+}
+
+// GetNexusOperationStarted waits for the start result of a caller-side Nexus operation.
+type GetNexusOperationStarted struct {
+	ID uint64 `json:"id"`
+}
+
+// ExecuteNexusOperation starts a Nexus operation from a PHP workflow.
+type ExecuteNexusOperation struct {
+	Endpoint     string                `json:"endpoint"`
+	Service      string                `json:"service"`
+	Operation    string                `json:"operation"`
+	Options      NexusOperationOptions `json:"options,omitzero"`
+	NexusHeaders map[string]string     `json:"nexusHeaders,omitempty"`
+}
+
+// NexusOperationParams validates endpoint and service names and builds ExecuteNexusOperationParams.
+func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payloads) (bindings.ExecuteNexusOperationParams, error) {
+	const op = errors.Op("nexus_operation_params")
+	const reservedPrefix = "__temporal_"
+
+	if cmd.Endpoint == "" {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus endpoint must not be empty"))
+	}
+	if cmd.Service == "" {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus service must not be empty"))
+	}
+	if strings.HasPrefix(cmd.Endpoint, reservedPrefix) {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus endpoint cannot use reserved __temporal_ prefix"))
+	}
+	if strings.HasPrefix(cmd.Service, reservedPrefix) {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus service cannot use reserved __temporal_ prefix"))
+	}
+
+	var input *commonpb.Payload
+	if pls := payloads.GetPayloads(); len(pls) > 0 {
+		input = pls[0]
+	}
+
+	client := bindings.NewNexusClient(cmd.Endpoint, cmd.Service)
+	options := workflow.NexusOperationOptions{
+		ScheduleToCloseTimeout: cmd.Options.ScheduleToCloseTimeout,
+		ScheduleToStartTimeout: cmd.Options.ScheduleToStartTimeout,
+		StartToCloseTimeout:    cmd.Options.StartToCloseTimeout,
+		CancellationType:       workflow.NexusOperationCancellationType(cmd.Options.CancellationType),
+		Summary:                cmd.Options.Summary,
+	}
+
+	return bindings.NewExecuteNexusOperationParams(client, cmd.Operation, input, options, cmd.NexusHeaders), nil
+}
+
 // ActivityParams maps activity command to activity params.
 func (cmd ExecuteActivity) ActivityParams(env bindings.WorkflowEnvironment, payloads *commonpb.Payloads, header *commonpb.Header) bindings.ExecuteActivityParams {
 	params := bindings.ExecuteActivityParams{
@@ -446,6 +566,10 @@ func CommandName(cmd any) (string, error) {
 		return invokeLocalActivityCommand, nil
 	case InvokeUpdate, *InvokeUpdate:
 		return invokeUpdateCommand, nil
+	case InvokeNexusOperation, *InvokeNexusOperation:
+		return invokeNexusOperationCommand, nil
+	case CancelNexusOperation, *CancelNexusOperation:
+		return cancelNexusOperationCommand, nil
 	default:
 		return "", errors.E(op, errors.Errorf("undefined command type: %s", cmd))
 	}
@@ -538,6 +662,21 @@ func InitCommand(name string) (any, error) {
 
 	case invokeUpdateCommand:
 		return &InvokeUpdate{}, nil
+
+	case invokeNexusOperationCommand:
+		return &InvokeNexusOperation{}, nil
+
+	case cancelNexusOperationCommand:
+		return &CancelNexusOperation{}, nil
+
+	case executeNexusOperationCommand:
+		return &ExecuteNexusOperation{}, nil
+
+	case getNexusOperationStartedCommand:
+		return &GetNexusOperationStarted{}, nil
+
+	case nexusOperationStartedCommand:
+		return &NexusOperationStarted{}, nil
 
 	default:
 		return nil, errors.E(op, errors.Errorf("undefined command name: %s, possible outdated RoadRunner version", name))

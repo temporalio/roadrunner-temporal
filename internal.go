@@ -95,12 +95,12 @@ func (p *Plugin) initPool() error {
 
 	// set all fields
 	// we have only 1 worker for the workflow pool
-	p.wwPID = int(wp.Workers()[0].Pid())
+	p.wwPID.Store(wp.Workers()[0].Pid())
 
 	wfDef := aggregatedpool.NewWorkflowDefinition(codec, laDef.ExecuteLA, wp, p.log)
 
 	// get worker information
-	wi, err := WorkerInfo(codec, wp, p.rrVersion, p.wwPID)
+	wi, err := WorkerInfo(codec, wp, p.rrVersion, int(p.wwPID.Load()))
 	if err != nil {
 		return err
 	}
@@ -114,16 +114,22 @@ func (p *Plugin) initPool() error {
 		return err
 	}
 
-	err = p.startWorkers(wfDef, actDef, wi)
-	if err != nil {
-		return err
-	}
-
 	p.temporal.rrWorkflowDef.Store(wfDef)
 	p.temporal.rrActivityDef.Store(actDef)
 	p.codec = codec
+	p.temporal.workerInfo = wi
+	p.temporal.activities = ActivitiesInfo(wi)
+	p.temporal.workflows = WorkflowsInfo(wi)
+	p.temporal.nexusServices = NexusServicesInfo(wi)
 	p.actP = ap
 	p.wfP = wp
+
+	if !p.lambdaMode {
+		err = p.startWorkers(wfDef, actDef, aggregatedpool.NewNexusHandler(codec, ap, p.log, p.config.Namespace), wi)
+		if err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -171,6 +177,7 @@ func (p *Plugin) initTemporalClient(phpSdkVersion string, flags map[string]strin
 		Namespace:               p.config.Namespace,
 		Logger:                  logger.NewSlogAdapter(p.log),
 		DataConverter:           dc,
+		ExternalStorage:         p.temporal.externalStorage,
 		WorkerHeartbeatInterval: heartbeatInterval,
 		SdkName:                 clientNameHeaderValue,
 		SdkVersion:              phpSdkVersion,

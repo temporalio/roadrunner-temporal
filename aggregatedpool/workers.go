@@ -112,7 +112,22 @@ func registerWorkflow(register func(), name, taskQueue string) (err error) {
 	return nil
 }
 
-func TemporalWorkers(wDef *Workflow, actDef *Activity, wi []*internal.WorkerInfo, log *slog.Logger, tc temporalClient.Client, interceptors map[string]api.Interceptor, configuredInterceptors []string) ([]worker.Worker, error) {
+// registerNexusService recovers panics from SDK Nexus service registration and returns an error.
+func registerNexusService(register func(), service, taskQueue string) (err error) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+
+		err = errors.E(errors.Op("temporal_register_nexus_service"), errors.Errorf("failed to register nexus service %q on task queue %q: %v", service, taskQueue, r))
+	}()
+
+	register()
+	return nil
+}
+
+func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandler, wi []*internal.WorkerInfo, log *slog.Logger, tc temporalClient.Client, interceptors map[string]api.Interceptor, configuredInterceptors []string) ([]worker.Worker, error) {
 	resolved, err := ResolveInterceptors(interceptors, configuredInterceptors)
 	if err != nil {
 		return nil, err
@@ -158,15 +173,24 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, wi []*internal.WorkerInfo
 					)
 				}
 
+				// Set LoadDynamicRuntimeOptions only when a behavior is declared.
+				// A callback that returns VersioningBehaviorUnspecified overrides DefaultVersioningBehavior in the Temporal Go SDK.
+				options := workflow.DynamicRegisterOptions{}
+				if behavior := wf.VersioningBehavior; behavior != workflow.VersioningBehaviorUnspecified {
+					options.LoadDynamicRuntimeOptions = func(workflow.LoadDynamicRuntimeOptionsDetails) (workflow.DynamicRuntimeOptions, error) {
+						return workflow.DynamicRuntimeOptions{VersioningBehavior: behavior}, nil
+					}
+				}
+
 				err := registerWorkflow(func() {
-					wrk.RegisterDynamicWorkflow(wDef, workflow.DynamicRegisterOptions{})
+					wrk.RegisterDynamicWorkflow(wDef, options)
 				}, wf.Name, workerInfo.TaskQueue)
 				if err != nil {
 					return nil, err
 				}
 				dynamicWorkflowRegistered = true
 
-				log.Debug("dynamic workflow registered", tq, workerInfo.TaskQueue, "workflow name", wf.Name)
+				log.Debug("dynamic workflow registered", tq, workerInfo.TaskQueue, "workflow name", wf.Name, "versioning_behavior", int(wf.VersioningBehavior))
 
 				continue
 			}
@@ -187,6 +211,9 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, wi []*internal.WorkerInfo
 
 		if actDef.disableActivityWorkers {
 			log.Debug("activity workers disabled", tq, workerInfo.TaskQueue)
+			if len(workerInfo.NexusServices) > 0 {
+				log.Warn("activity workers disabled; skipping nexus services", tq, workerInfo.TaskQueue, "count", len(workerInfo.NexusServices))
+			}
 			// add worker to the pool without activities
 			workers = append(workers, wrk)
 			continue
@@ -201,6 +228,23 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, wi []*internal.WorkerInfo
 
 			log.Debug("activity registered", tq, workerInfo.TaskQueue, "workflow name", activity.Name)
 		}
+		if nexusHandler != nil && len(workerInfo.NexusServices) > 0 {
+			for _, ns := range workerInfo.NexusServices {
+				svc, err := nexusHandler.CreateNexusService(workerInfo.TaskQueue, ns.Name, ns.Operations)
+				if err != nil {
+					return nil, errors.E(errors.Op("temporal_register_nexus_service"), err)
+				}
+				err = registerNexusService(func() {
+					wrk.RegisterNexusService(svc)
+				}, ns.Name, workerInfo.TaskQueue)
+				if err != nil {
+					return nil, err
+				}
+
+				log.Debug("nexus service registered", tq, workerInfo.TaskQueue, "service", ns.Name, "ops", ns.Operations)
+			}
+		}
+
 		// add worker to the pool
 		workers = append(workers, wrk)
 	}

@@ -2,6 +2,7 @@ package rrtemporal
 
 import (
 	"crypto/tls"
+	"net/url"
 	"os"
 	"time"
 
@@ -17,6 +18,7 @@ type Config struct {
 	Interceptors           []string     `mapstructure:"interceptors"`
 	DataConverters         []string     `mapstructure:"data_converters"`
 	DisableActivityWorkers bool         `mapstructure:"disable_activity_workers"`
+	Lambda                 Lambda       `mapstructure:"lambda"`
 
 	Address   string `mapstructure:"address"`
 	Namespace string `mapstructure:"namespace"`
@@ -24,6 +26,8 @@ type Config struct {
 
 	// 0 = sdk-go default (60s); out-of-range values are clamped to 1s–60s (see initTemporalClient).
 	WorkerHeartbeatInterval time.Duration `mapstructure:"worker_heartbeat_interval"`
+
+	ExternalStorage *ExternalStorage `mapstructure:"external_storage"`
 }
 
 const (
@@ -88,6 +92,45 @@ type TLS struct {
 	UseH2C     bool           `mapstructure:"use_h2c"`
 	// auth type
 	auth tls.ClientAuthType
+}
+
+type Lambda struct {
+	ShutdownBuffer  time.Duration `mapstructure:"shutdown_buffer"`
+	GracefulTimeout time.Duration `mapstructure:"graceful_timeout"`
+}
+
+const (
+	defaultLambdaGracefulTimeout = 5 * time.Second
+	lambdaResponseReserve        = time.Second
+)
+
+func (l *Lambda) InitDefaults() error {
+	const op = errors.Op("init_defaults_temporal_lambda")
+
+	if l.GracefulTimeout < 0 {
+		return errors.E(op, errors.Str("temporal.lambda.graceful_timeout must not be negative"))
+	}
+
+	if l.ShutdownBuffer < 0 {
+		return errors.E(op, errors.Str("temporal.lambda.shutdown_buffer must not be negative"))
+	}
+
+	if l.GracefulTimeout == 0 {
+		l.GracefulTimeout = defaultLambdaGracefulTimeout
+	}
+
+	if l.ShutdownBuffer == 0 {
+		l.ShutdownBuffer = l.GracefulTimeout + lambdaResponseReserve
+	}
+
+	if l.ShutdownBuffer <= l.GracefulTimeout {
+		return errors.E(op, errors.Errorf(
+			"temporal.lambda.shutdown_buffer (%s) must exceed temporal.lambda.graceful_timeout (%s) to leave room for the Runtime API response",
+			l.ShutdownBuffer, l.GracefulTimeout,
+		))
+	}
+
+	return nil
 }
 
 func (c *Config) InitDefault() error {
@@ -186,6 +229,39 @@ func (c *Config) InitDefault() error {
 		}
 	}
 
+	if c.ExternalStorage != nil {
+		if c.ExternalStorage.Driver == "" {
+			c.ExternalStorage.Driver = externalStorageDriverS3
+		}
+
+		if c.ExternalStorage.PayloadSizeThreshold < 0 {
+			return errors.E(op, errors.Str("external_storage.payload_size_threshold must not be negative"))
+		}
+
+		s3cfg := c.ExternalStorage.S3
+		switch c.ExternalStorage.Driver {
+		case externalStorageDriverS3:
+			if s3cfg == nil || s3cfg.Bucket == "" {
+				return errors.E(op, errors.Str("external_storage.s3.bucket must be set for the s3 driver"))
+			}
+
+			if s3cfg.Endpoint != "" {
+				u, err := url.Parse(s3cfg.Endpoint)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					return errors.E(op, errors.Errorf("external_storage.s3.endpoint must be an absolute http or https URL, got %q", s3cfg.Endpoint))
+				}
+			}
+
+			if (s3cfg.Key == "") != (s3cfg.Secret == "") {
+				return errors.E(op, errors.Str("external_storage.s3.key and external_storage.s3.secret must be set together"))
+			}
+		default:
+			if s3cfg != nil {
+				return errors.E(op, errors.Errorf("external_storage.s3 is set, but the driver is %q", c.ExternalStorage.Driver))
+			}
+		}
+	}
+
 	// Validate interceptor names
 	if len(c.Interceptors) > 0 {
 		seen := make(map[string]struct{}, len(c.Interceptors))
@@ -212,6 +288,10 @@ func (c *Config) InitDefault() error {
 			}
 			seen[encoding] = struct{}{}
 		}
+	}
+
+	if err := c.Lambda.InitDefaults(); err != nil {
+		return errors.E(op, err)
 	}
 
 	return nil

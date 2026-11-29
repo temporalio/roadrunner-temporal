@@ -93,3 +93,72 @@ func TestEncodeContextOmitsEmptyFields(t *testing.T) {
 	require.NoError(t, c.Encode(&internal.Context{}, p, &internal.Message{Command: internal.GetWorkerInfo{}}))
 	require.JSONEq(t, `{"rr_id":"","continue_as_new_suggested":false}`, string(p.Context))
 }
+
+func TestDecodeExecuteNexusOperation(t *testing.T) {
+	tests := []struct {
+		name    string
+		options string
+		want    internal.ExecuteNexusOperation
+	}{
+		{
+			name:    "full options with nanosecond durations and headers",
+			options: `{"endpoint":"ep","service":"GreetingService","operation":"greet","options":{"scheduleToCloseTimeout":30000000000,"scheduleToStartTimeout":5000000000,"startToCloseTimeout":10000000000,"cancellationType":2,"summary":"call greet"},"nexusHeaders":{"x-trace":"abc"}}`,
+			want: internal.ExecuteNexusOperation{
+				Endpoint:  "ep",
+				Service:   "GreetingService",
+				Operation: "greet",
+				Options: internal.NexusOperationOptions{
+					ScheduleToCloseTimeout: 30 * time.Second,
+					ScheduleToStartTimeout: 5 * time.Second,
+					StartToCloseTimeout:    10 * time.Second,
+					CancellationType:       2,
+					Summary:                "call greet",
+				},
+				NexusHeaders: map[string]string{"x-trace": "abc"},
+			},
+		},
+		{
+			name:    "empty options and empty headers object",
+			options: `{"endpoint":"ep","service":"GreetingService","operation":"greet","options":{},"nexusHeaders":{}}`,
+			want: internal.ExecuteNexusOperation{
+				Endpoint:     "ep",
+				Service:      "GreetingService",
+				Operation:    "greet",
+				NexusHeaders: map[string]string{},
+			},
+		},
+	}
+
+	c := NewCodec(slog.Default(), converter.GetDefaultDataConverter())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := proto.Marshal(&protocolV1.Frame{Messages: []*protocolV1.Message{
+				{Command: "ExecuteNexusOperation", Options: []byte(tt.options)},
+			}})
+			require.NoError(t, err)
+
+			var out []*internal.Message
+			require.NoError(t, c.Decode(&payload.Payload{Body: body}, &out))
+			require.Len(t, out, 1)
+			require.Equal(t, &tt.want, out[0].Command)
+		})
+	}
+}
+
+func TestCommandName_RejectsPHPToGoNexusCommands(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  any
+	}{
+		{name: "ExecuteNexusOperation", cmd: internal.ExecuteNexusOperation{}},
+		{name: "GetNexusOperationStarted", cmd: internal.GetNexusOperationStarted{}},
+		{name: "NexusOperationStarted", cmd: internal.NexusOperationStarted{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := internal.CommandName(tt.cmd)
+			require.Error(t, err)
+		})
+	}
+}
