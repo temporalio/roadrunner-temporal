@@ -6,22 +6,29 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	protocolV1 "github.com/roadrunner-server/api-go/v6/temporal/v1"
 	"github.com/roadrunner-server/pool/v2/payload"
 	staticPool "github.com/roadrunner-server/pool/v2/pool/static_pool"
+	"github.com/roadrunner-server/pool/v2/worker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/roadrunner-temporal/v6/api"
+	"github.com/temporalio/roadrunner-temporal/v6/canceller"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
 	rrproto "github.com/temporalio/roadrunner-temporal/v6/internal/codec/proto"
+	"github.com/temporalio/roadrunner-temporal/v6/queue"
+	"github.com/temporalio/roadrunner-temporal/v6/registry"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/converter"
+	bindings "go.temporal.io/sdk/internalbindings"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/workflow"
 	pb "google.golang.org/protobuf/proto"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -416,4 +423,257 @@ func TestNexusStartOperation_ContextCancelDoesNotSendMethodCancel(t *testing.T) 
 
 	_, initErr := internal.InitCommand("CancelNexusOperationMethod")
 	require.Error(t, initErr)
+}
+
+type stubWorkerPool struct {
+	api.Pool
+}
+
+func (stubWorkerPool) Workers() []*worker.Process { return nil }
+
+type stubNexusWorkflowEnv struct {
+	bindings.WorkflowEnvironment
+
+	executeFn    func(params bindings.ExecuteNexusOperationParams, cb func(*commonpb.Payload, error), started func(string, error)) int64
+	canceledSeqs []int64
+	abandonedSeq []int64
+}
+
+func (e *stubNexusWorkflowEnv) GetDataConverter() converter.DataConverter {
+	return converter.GetDefaultDataConverter()
+}
+
+func (e *stubNexusWorkflowEnv) ExecuteNexusOperation(
+	params bindings.ExecuteNexusOperationParams,
+	callback func(*commonpb.Payload, error),
+	startedHandler func(token string, e error),
+) int64 {
+	return e.executeFn(params, callback, startedHandler)
+}
+
+func (e *stubNexusWorkflowEnv) RequestCancelNexusOperation(seq int64) {
+	e.canceledSeqs = append(e.canceledSeqs, seq)
+}
+
+func (e *stubNexusWorkflowEnv) AbandonNexusOperation(seq int64) {
+	e.abandonedSeq = append(e.abandonedSeq, seq)
+}
+
+func newTestNexusWorkflow(env bindings.WorkflowEnvironment) *Workflow {
+	wp := &Workflow{
+		env:          env,
+		pool:         stubWorkerPool{},
+		mq:           queue.NewMessageQueue(seq),
+		canceller:    new(canceller.Canceller),
+		nexusStarted: new(registry.NexusStartedRegistry),
+		log:          slog.New(slog.DiscardHandler),
+	}
+	atomic.StoreUint32(&wp.inLoop, 1)
+	return wp
+}
+
+func TestWorkflow_ExecuteNexusOperation_InlineFailureDoesNotRegisterCancellerOrHangStart(t *testing.T) {
+	inlineErr := errors.New("summary encode failed")
+	env := &stubNexusWorkflowEnv{
+		executeFn: func(_ bindings.ExecuteNexusOperationParams, cb func(*commonpb.Payload, error), _ func(string, error)) int64 {
+			cb(nil, inlineErr)
+			return 0
+		},
+	}
+	wp := newTestNexusWorkflow(env)
+
+	err := wp.handleMessage(&internal.Message{
+		ID: 10,
+		Command: &internal.ExecuteNexusOperation{
+			Endpoint:  "ep",
+			Service:   "GreetingService",
+			Operation: "greet",
+		},
+	})
+	require.NoError(t, err)
+
+	// Canceling after inline failure must not call RequestCancelNexusOperation(0).
+	require.NoError(t, wp.canceller.Cancel(10))
+	assert.Empty(t, env.canceledSeqs)
+	assert.Empty(t, env.abandonedSeq)
+
+	// GetNexusOperationStarted must resolve with the inline error rather than hang.
+	err = wp.handleMessage(&internal.Message{
+		ID:      11,
+		Command: &internal.GetNexusOperationStarted{ID: 10},
+	})
+	require.NoError(t, err)
+
+	msgs := wp.mq.Messages()
+	require.Len(t, msgs, 2)
+	assert.Equal(t, uint64(10), msgs[0].ID)
+	require.NotNil(t, msgs[0].Failure)
+	assert.Contains(t, msgs[0].Failure.GetMessage(), inlineErr.Error())
+	assert.Equal(t, uint64(11), msgs[1].ID)
+	require.NotNil(t, msgs[1].Failure)
+	assert.Contains(t, msgs[1].Failure.GetMessage(), inlineErr.Error())
+}
+
+func TestWorkflow_ExecuteNexusOperation_InvalidEndpointOrServiceReturnsError(t *testing.T) {
+	cases := []struct {
+		name     string
+		endpoint string
+		service  string
+	}{
+		{name: "empty endpoint", endpoint: "", service: "GreetingService"},
+		{name: "empty service", endpoint: "ep", service: ""},
+		{name: "reserved endpoint prefix", endpoint: "__temporal_ep", service: "GreetingService"},
+		{name: "reserved service prefix", endpoint: "ep", service: "__temporal_svc"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &stubNexusWorkflowEnv{
+				executeFn: func(_ bindings.ExecuteNexusOperationParams, _ func(*commonpb.Payload, error), _ func(string, error)) int64 {
+					t.Fatal("ExecuteNexusOperation must not be called for invalid endpoint/service")
+					return 0
+				},
+			}
+			wp := newTestNexusWorkflow(env)
+
+			err := wp.handleMessage(&internal.Message{
+				ID: 1,
+				Command: &internal.ExecuteNexusOperation{
+					Endpoint:  tc.endpoint,
+					Service:   tc.service,
+					Operation: "greet",
+				},
+			})
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestWorkflow_ExecuteNexusOperation_CancellationType(t *testing.T) {
+	cases := []struct {
+		name          string
+		cancelType    workflow.NexusOperationCancellationType
+		wantCanceled  []int64
+		wantAbandoned []int64
+	}{
+		{
+			name:          "abandon calls AbandonNexusOperation",
+			cancelType:    workflow.NexusOperationCancellationTypeAbandon,
+			wantAbandoned: []int64{42},
+		},
+		{
+			name:         "try cancel calls RequestCancelNexusOperation",
+			cancelType:   workflow.NexusOperationCancellationTypeTryCancel,
+			wantCanceled: []int64{42},
+		},
+		{
+			name:         "wait completed calls RequestCancelNexusOperation",
+			cancelType:   workflow.NexusOperationCancellationTypeWaitCompleted,
+			wantCanceled: []int64{42},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &stubNexusWorkflowEnv{
+				executeFn: func(_ bindings.ExecuteNexusOperationParams, _ func(*commonpb.Payload, error), _ func(string, error)) int64 {
+					return 42
+				},
+			}
+			wp := newTestNexusWorkflow(env)
+
+			require.NoError(t, wp.handleMessage(&internal.Message{
+				ID: 20,
+				Command: &internal.ExecuteNexusOperation{
+					Endpoint:  "ep",
+					Service:   "GreetingService",
+					Operation: "waitForCancel",
+					Options:   internal.NexusOperationOptions{CancellationType: int(tc.cancelType)},
+				},
+			}))
+
+			require.NoError(t, wp.canceller.Cancel(20))
+			assert.Equal(t, tc.wantCanceled, env.canceledSeqs)
+			assert.Equal(t, tc.wantAbandoned, env.abandonedSeq)
+		})
+	}
+}
+
+func TestWorkflow_ExecuteNexusOperation_StartEnvelopeAndCompletionPayloads(t *testing.T) {
+	resultPayload, err := converter.GetDefaultDataConverter().ToPayload("hello")
+	require.NoError(t, err)
+
+	cases := []struct {
+		name           string
+		token          string
+		result         *commonpb.Payload
+		wantAsync      bool
+		wantToken      string
+		wantPayloadCnt int
+	}{
+		{
+			name:           "async start with non-nil result payload",
+			token:          "tok-1",
+			result:         resultPayload,
+			wantAsync:      true,
+			wantToken:      "tok-1",
+			wantPayloadCnt: 1,
+		},
+		{
+			name:           "sync start with nil result payload",
+			token:          "",
+			result:         nil,
+			wantAsync:      false,
+			wantToken:      "",
+			wantPayloadCnt: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotComplete func(*commonpb.Payload, error)
+			var gotStarted func(string, error)
+			env := &stubNexusWorkflowEnv{
+				executeFn: func(_ bindings.ExecuteNexusOperationParams, cb func(*commonpb.Payload, error), started func(string, error)) int64 {
+					gotComplete = cb
+					gotStarted = started
+					return 7
+				},
+			}
+			wp := newTestNexusWorkflow(env)
+
+			require.NoError(t, wp.handleMessage(&internal.Message{
+				ID: 30,
+				Command: &internal.ExecuteNexusOperation{
+					Endpoint:  "ep",
+					Service:   "GreetingService",
+					Operation: "greet",
+				},
+			}))
+
+			// Started arrives before GetNexusOperationStarted (inline listen path).
+			gotStarted(tc.token, nil)
+			wp.pendingFlush = false
+
+			require.NoError(t, wp.handleMessage(&internal.Message{
+				ID:      31,
+				Command: &internal.GetNexusOperationStarted{ID: 30},
+			}))
+			assert.True(t, wp.pendingFlush)
+
+			gotComplete(tc.result, nil)
+
+			msgs := wp.mq.Messages()
+			require.Len(t, msgs, 2)
+			assert.Equal(t, uint64(31), msgs[0].ID)
+
+			var envelope internal.NexusStartEnvelope
+			require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(msgs[0].Payloads, &envelope))
+			assert.Equal(t, tc.wantAsync, envelope.Async)
+			assert.Equal(t, tc.wantToken, envelope.Token)
+
+			assert.Equal(t, uint64(30), msgs[1].ID)
+			assert.Len(t, msgs[1].Payloads.GetPayloads(), tc.wantPayloadCnt)
+		})
+	}
 }

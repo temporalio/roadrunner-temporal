@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"strings"
 	"time"
 
 	"github.com/roadrunner-server/errors"
@@ -405,6 +406,12 @@ type NexusOperationOptions struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+// NexusStartEnvelope is the payload returned for GetNexusOperationStarted.
+type NexusStartEnvelope struct {
+	Async bool   `json:"async"`
+	Token string `json:"token,omitempty"`
+}
+
 // GetNexusOperationStarted: PHP -> Go, wait for the start result of a caller-side Nexus operation.
 type GetNexusOperationStarted struct {
 	ID uint64 `json:"id"`
@@ -419,8 +426,24 @@ type ExecuteNexusOperation struct {
 	NexusHeaders map[string]string     `json:"nexusHeaders,omitempty"`
 }
 
-// NexusOperationParams builds ExecuteNexusOperationParams for a single-payload Nexus input.
-func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payloads) bindings.ExecuteNexusOperationParams {
+// NexusOperationParams validates endpoint and service names and builds ExecuteNexusOperationParams.
+func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payloads) (bindings.ExecuteNexusOperationParams, error) {
+	const op = errors.Op("nexus_operation_params")
+	const reservedPrefix = "__temporal_"
+
+	if cmd.Endpoint == "" {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus endpoint must not be empty"))
+	}
+	if cmd.Service == "" {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus service must not be empty"))
+	}
+	if strings.HasPrefix(cmd.Endpoint, reservedPrefix) {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus endpoint cannot use reserved __temporal_ prefix"))
+	}
+	if strings.HasPrefix(cmd.Service, reservedPrefix) {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus service cannot use reserved __temporal_ prefix"))
+	}
+
 	var input *commonpb.Payload
 	if pls := payloads.GetPayloads(); len(pls) > 0 {
 		input = pls[0]
@@ -435,7 +458,7 @@ func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payload
 		Summary:                cmd.Options.Summary,
 	}
 
-	return bindings.NewExecuteNexusOperationParams(client, cmd.Operation, input, options, cmd.NexusHeaders)
+	return bindings.NewExecuteNexusOperationParams(client, cmd.Operation, input, options, cmd.NexusHeaders), nil
 }
 
 // ActivityParams maps activity command to activity params.

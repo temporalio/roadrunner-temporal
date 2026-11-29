@@ -202,11 +202,6 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 		timerID := wp.env.NewTimer(command.ToDuration(), workflow.TimerOptions{
 			Summary: command.Summary,
 		}, nil, wp.createCallback(msg.ID, "NewTimer"))
-		// A non-positive duration is resolved by the SDK inside NewTimer: the callback
-		// already ran, no timer exists, nothing to cancel.
-		if timerID == nil {
-			break
-		}
 		wp.canceller.Register(msg.ID, func() error {
 			if timerID != nil {
 				wp.log.Debug("cancel timer request", "timerID", timerID.String())
@@ -509,15 +504,53 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 			"operation", command.Operation,
 		)
 
-		params := command.NexusOperationParams(msg.Payloads)
+		params, err := command.NexusOperationParams(msg.Payloads)
+		if err != nil {
+			return errors.E(op, err)
+		}
+
+		var inlineErr error
+		completionCb := wp.createCallback(msg.ID, "ExecuteNexusOperation")
+		startedCb := func(token string, err error) {
+			if wp.deliverInline() {
+				wp.nexusStarted.Push(msg.ID, token, err)
+				return
+			}
+			wp.callbacks = append(wp.callbacks, func() {
+				wp.nexusStarted.Push(msg.ID, token, err)
+			})
+		}
 
 		nexusSeq := wp.env.ExecuteNexusOperation(
 			params,
-			wp.makeNexusCompletionResponseCallback(msg.ID),
-			wp.makeNexusStartedRegistryCallback(msg.ID),
+			func(result *commonpb.Payload, err error) {
+				if err != nil {
+					inlineErr = err
+				}
+				payloads := &commonpb.Payloads{}
+				if result != nil {
+					payloads.Payloads = []*commonpb.Payload{result}
+				}
+				completionCb(payloads, err)
+			},
+			startedCb,
 		)
 
+		// ExecuteNexusOperation returns 0 after invoking the completion callback inline on metadata error.
+		if nexusSeq == 0 {
+			if inlineErr != nil {
+				wp.nexusStarted.Push(msg.ID, "", inlineErr)
+			}
+			break
+		}
+
+		cancelType := workflow.NexusOperationCancellationType(command.Options.CancellationType)
 		wp.canceller.Register(msg.ID, func() error {
+			if cancelType == workflow.NexusOperationCancellationTypeAbandon {
+				wp.log.Debug("abandon nexus operation request", "seq", nexusSeq)
+				wp.env.AbandonNexusOperation(nexusSeq)
+				return nil
+			}
 			wp.log.Debug("cancel nexus operation request", "seq", nexusSeq)
 			wp.env.RequestCancelNexusOperation(nexusSeq)
 			return nil
@@ -526,17 +559,23 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 	case *internal.GetNexusOperationStarted:
 		wp.log.Debug("get nexus operation started", "ID", msg.ID, "startID", command.ID)
 
-		// Drop the slot on consume, not on completion: a fast op can complete
-		// before PHP asks, and discarding early would hang this Listen forever.
+		// Discard on consume so a fast operation completing before GetNexusOperationStarted does not hang Listen.
 		wp.nexusStarted.Listen(command.ID, func(token string, err error) {
 			defer wp.nexusStarted.Discard(command.ID)
-			// May fire inline when the token was already pushed.
 			wp.pendingFlush = true
 			if err != nil {
 				wp.mq.PushError(msg.ID, temporal.GetDefaultFailureConverter().ErrorToFailure(err), wp.getWorkflowWorkerPid())
 				return
 			}
-			wp.pushStartEnvelope(msg.ID, NexusStartEnvelope{Async: token != "", Token: token})
+			payloads, convErr := wp.env.GetDataConverter().ToPayloads(internal.NexusStartEnvelope{
+				Async: token != "",
+				Token: token,
+			})
+			if convErr != nil {
+				wp.mq.PushError(msg.ID, temporal.GetDefaultFailureConverter().ErrorToFailure(convErr), wp.getWorkflowWorkerPid())
+				return
+			}
+			wp.mq.PushResponse(msg.ID, payloads, wp.getWorkflowWorkerPid())
 		})
 
 	default:
@@ -663,6 +702,7 @@ func (wp *Workflow) flushQueue() error {
 		return err
 	}
 	wp.mq.Flush()
+	wp.pendingFlush = false
 	wp.pipeline = append(wp.pipeline, msgs...)
 
 	return nil
