@@ -1,9 +1,11 @@
 package rrtemporal
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,38 +23,60 @@ import (
 )
 
 func TestConfigInitDefault_ExternalStorage(t *testing.T) {
-	cases := map[string]struct {
+	cases := []struct {
+		name    string
 		storage *ExternalStorage
 		err     string
 	}{
-		"negative threshold": {
+		{
+			name:    "negative threshold",
 			storage: &ExternalStorage{PayloadSizeThreshold: -1, S3: &S3Storage{Bucket: "payloads"}},
 			err:     "external_storage.payload_size_threshold must not be negative",
 		},
-		"s3 without section": {
+		{
+			name:    "s3 without section",
 			storage: &ExternalStorage{},
 			err:     "external_storage.s3.bucket must be set for the s3 driver",
 		},
-		"s3 without bucket": {
+		{
+			name:    "s3 without bucket",
 			storage: &ExternalStorage{S3: &S3Storage{Region: "us-east-1"}},
 			err:     "external_storage.s3.bucket must be set for the s3 driver",
 		},
-		"s3 section with another driver": {
+		{
+			name:    "s3 section with another driver",
 			storage: &ExternalStorage{Driver: "custom", S3: &S3Storage{Bucket: "payloads"}},
 			err:     `external_storage.s3 is set, but the driver is "custom"`,
 		},
-		"endpoint without scheme": {
+		{
+			name:    "endpoint without scheme",
 			storage: &ExternalStorage{S3: &S3Storage{Bucket: "payloads", Endpoint: "minio:9000"}},
 			err:     `external_storage.s3.endpoint must be an absolute http or https URL, got "minio:9000"`,
 		},
-		"key without secret": {
+		{
+			name:    "endpoint with non-http scheme",
+			storage: &ExternalStorage{S3: &S3Storage{Bucket: "payloads", Endpoint: "ftp://minio:9000"}},
+			err:     `external_storage.s3.endpoint must be an absolute http or https URL, got "ftp://minio:9000"`,
+		},
+		{
+			name:    "endpoint without host",
+			storage: &ExternalStorage{S3: &S3Storage{Bucket: "payloads", Endpoint: "http://"}},
+			err:     `external_storage.s3.endpoint must be an absolute http or https URL, got "http://"`,
+		},
+		{
+			name:    "key without secret",
 			storage: &ExternalStorage{S3: &S3Storage{Bucket: "payloads", Key: "key"}},
+			err:     "external_storage.s3.key and external_storage.s3.secret must be set together",
+		},
+		{
+			name:    "secret without key",
+			storage: &ExternalStorage{S3: &S3Storage{Bucket: "payloads", Secret: "secret"}},
 			err:     "external_storage.s3.key and external_storage.s3.secret must be set together",
 		},
 	}
 
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			err := (&Config{ExternalStorage: tc.storage}).InitDefault()
 
 			require.Error(t, err)
@@ -61,24 +85,46 @@ func TestConfigInitDefault_ExternalStorage(t *testing.T) {
 	}
 }
 
-func TestConfigInitDefault_ExternalStorageDefaultsToS3(t *testing.T) {
-	cfg := &Config{ExternalStorage: &ExternalStorage{S3: &S3Storage{Bucket: "payloads", Endpoint: "http://127.0.0.1:9000"}}}
+func TestConfigInitDefault_ExternalStorageValid(t *testing.T) {
+	cases := []struct {
+		name           string
+		storage        *ExternalStorage
+		expectedDriver string
+	}{
+		{
+			name:           "defaults to s3",
+			storage:        &ExternalStorage{S3: &S3Storage{Bucket: "payloads", Endpoint: "http://127.0.0.1:9000"}},
+			expectedDriver: "s3",
+		},
+		{
+			name:           "registered custom driver",
+			storage:        &ExternalStorage{Driver: "custom"},
+			expectedDriver: "custom",
+		},
+		{
+			name:           "s3 with credentials and https endpoint",
+			storage:        &ExternalStorage{Driver: "s3", S3: &S3Storage{Bucket: "payloads", Endpoint: "https://s3.example.com", Key: "key", Secret: "secret"}},
+			expectedDriver: "s3",
+		},
+	}
 
-	require.NoError(t, cfg.InitDefault())
-	assert.Equal(t, "s3", cfg.ExternalStorage.Driver)
-}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{ExternalStorage: tc.storage}
 
-func TestConfigInitDefault_ExternalStorageWithRegisteredDriver(t *testing.T) {
-	cfg := &Config{ExternalStorage: &ExternalStorage{Driver: "custom"}}
-
-	require.NoError(t, cfg.InitDefault())
+			require.NoError(t, cfg.InitDefault())
+			assert.Equal(t, tc.expectedDriver, cfg.ExternalStorage.Driver)
+		})
+	}
 }
 
 func TestNewS3StorageDriver_RequiresRegion(t *testing.T) {
 	t.Setenv("AWS_REGION", "")
 	t.Setenv("AWS_DEFAULT_REGION", "")
-	t.Setenv("AWS_CONFIG_FILE", t.TempDir()+"/missing")
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", t.TempDir()+"/missing")
+	t.Setenv("AWS_DEFAULTS_MODE", "")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "missing"))
 
 	_, err := newS3StorageDriver(&S3Storage{Bucket: "payloads"})
 
@@ -86,17 +132,56 @@ func TestNewS3StorageDriver_RequiresRegion(t *testing.T) {
 	assert.Contains(t, err.Error(), "external_storage.s3.region is not set")
 }
 
-type testStorageDriver struct {
-	driver converter.StorageDriver
+type stubStorageDriver struct {
+	name string
 }
 
-func (testStorageDriver) Name() string { return "custom" }
+func (s stubStorageDriver) Name() string { return s.name }
+
+func (stubStorageDriver) Type() string { return "stub" }
+
+func (stubStorageDriver) Store(converter.StorageDriverStoreContext, []*commonpb.Payload) ([]converter.StorageDriverClaim, error) {
+	return nil, nil
+}
+
+func (stubStorageDriver) Retrieve(converter.StorageDriverRetrieveContext, []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
+	return nil, nil
+}
+
+type testStorageDriver struct {
+	pluginName string
+	driver     converter.StorageDriver
+}
+
+func (d testStorageDriver) Name() string {
+	if d.pluginName != "" {
+		return d.pluginName
+	}
+	return "custom"
+}
 
 func (d testStorageDriver) StorageDriver() converter.StorageDriver { return d.driver }
 
+func TestInitExternalStorage_BuiltInS3(t *testing.T) {
+	p := testPluginWithStorage(&ExternalStorage{
+		Driver:               "s3",
+		PayloadSizeThreshold: 2048,
+		S3: &S3Storage{
+			Bucket:     "payloads",
+			Region:     "us-east-1",
+			DriverName: "custom-s3",
+		},
+	})
+
+	require.NoError(t, p.initExternalStorage())
+	require.Len(t, p.temporal.externalStorage.Drivers, 1)
+	require.NotNil(t, p.temporal.externalStorage.Drivers[0])
+	assert.Equal(t, "custom-s3", p.temporal.externalStorage.Drivers[0].Name())
+	assert.Equal(t, 2048, p.temporal.externalStorage.PayloadSizeThreshold)
+}
+
 func TestInitExternalStorage_UsesRegisteredDriver(t *testing.T) {
-	driver, err := newS3StorageDriver(&S3Storage{Bucket: "payloads", Region: "us-east-1", DriverName: "registered"})
-	require.NoError(t, err)
+	driver := stubStorageDriver{name: "registered"}
 	p := testPluginWithStorage(&ExternalStorage{Driver: "custom", PayloadSizeThreshold: 1024})
 	p.temporal.storageDrivers["custom"] = testStorageDriver{driver: driver}
 
@@ -105,13 +190,55 @@ func TestInitExternalStorage_UsesRegisteredDriver(t *testing.T) {
 	assert.Equal(t, 1024, p.temporal.externalStorage.PayloadSizeThreshold)
 }
 
-func TestInitExternalStorage_FailsOnUnknownDriver(t *testing.T) {
-	p := testPluginWithStorage(&ExternalStorage{Driver: "missing"})
+func TestInitExternalStorage_Errors(t *testing.T) {
+	cases := []struct {
+		name    string
+		storage *ExternalStorage
+		drivers map[string]api.StorageDriver
+		err     string
+	}{
+		{
+			name:    "unknown driver",
+			storage: &ExternalStorage{Driver: "missing"},
+			err:     `external storage driver "missing" is not registered`,
+		},
+		{
+			name:    "nil driver",
+			storage: &ExternalStorage{Driver: "custom"},
+			drivers: map[string]api.StorageDriver{"custom": testStorageDriver{driver: nil}},
+			err:     `external storage driver "custom" returned a nil driver`,
+		},
+		{
+			name:    "empty driver name",
+			storage: &ExternalStorage{Driver: "custom"},
+			drivers: map[string]api.StorageDriver{"custom": testStorageDriver{driver: stubStorageDriver{name: ""}}},
+			err:     `external storage driver "custom" has an empty name`,
+		},
+		{
+			name:    "s3 missing region",
+			storage: &ExternalStorage{Driver: "s3", S3: &S3Storage{Bucket: "payloads"}},
+			err:     "external_storage.s3.region is not set",
+		},
+	}
 
-	err := p.initExternalStorage()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AWS_REGION", "")
+			t.Setenv("AWS_DEFAULT_REGION", "")
+			t.Setenv("AWS_DEFAULTS_MODE", "")
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+			t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "missing"))
+			t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "missing"))
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `external storage driver "missing" is not registered`)
+			p := testPluginWithStorage(tc.storage)
+			maps.Copy(p.temporal.storageDrivers, tc.drivers)
+
+			err := p.initExternalStorage()
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.err)
+		})
+	}
 }
 
 func TestInitExternalStorage_DisabledWithoutConfig(t *testing.T) {
@@ -119,6 +246,28 @@ func TestInitExternalStorage_DisabledWithoutConfig(t *testing.T) {
 
 	require.NoError(t, p.initExternalStorage())
 	assert.Empty(t, p.temporal.externalStorage.Drivers)
+}
+
+func TestPluginCollects_StorageDriver(t *testing.T) {
+	var logs bytes.Buffer
+	p := &Plugin{
+		log:      slog.New(slog.NewTextHandler(&logs, nil)),
+		temporal: &temporal{storageDrivers: make(map[string]api.StorageDriver)},
+	}
+
+	collectors := p.Collects()
+	require.Len(t, collectors, 3)
+
+	first := testStorageDriver{pluginName: "custom", driver: stubStorageDriver{name: "first"}}
+	second := testStorageDriver{pluginName: "custom", driver: stubStorageDriver{name: "second"}}
+
+	collectors[2].Callback(first)
+	assert.Equal(t, first, p.temporal.storageDrivers["custom"])
+	assert.Empty(t, logs.String())
+
+	collectors[2].Callback(second)
+	assert.Equal(t, second, p.temporal.storageDrivers["custom"])
+	assert.Contains(t, logs.String(), "storage driver with this name is already registered, overwriting")
 }
 
 func TestNewS3StorageDriver_UsesLimiterAndNamespace(t *testing.T) {

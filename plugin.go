@@ -69,7 +69,6 @@ type temporal struct {
 	dataConverters map[string]converter.PayloadConverter
 
 	storageDrivers  map[string]api.StorageDriver
-	s3Driver        converter.StorageDriver
 	externalStorage converter.ExternalStorage
 }
 
@@ -162,17 +161,10 @@ func (p *Plugin) Init(cfg api.Configurer, log Logger, server api.Server) error {
 		}
 	}
 
-	// initialize interceptors and data converters
+	// Initialize interceptors, data converters, and storage drivers.
 	p.temporal.interceptors = make(map[string]api.Interceptor)
 	p.temporal.dataConverters = make(map[string]converter.PayloadConverter)
 	p.temporal.storageDrivers = make(map[string]api.StorageDriver)
-
-	if p.config.ExternalStorage != nil && p.config.ExternalStorage.Driver == externalStorageDriverS3 {
-		p.temporal.s3Driver, err = newS3StorageDriver(p.config.ExternalStorage.S3)
-		if err != nil {
-			return errors.E(op, err)
-		}
-	}
 
 	return nil
 }
@@ -384,7 +376,7 @@ func (p *Plugin) startWorkers(wfDef *aggregatedpool.Workflow, actDef *aggregated
 	return nil
 }
 
-// Collects registers dependency injection collectors for Temporal worker interceptors and custom payload converters.
+// Collects registers dependency injection collectors for worker interceptors, payload converters, and storage drivers.
 func (p *Plugin) Collects() []*dep.In {
 	return []*dep.In{
 		dep.Fits(func(pp any) {

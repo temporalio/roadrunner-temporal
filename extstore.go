@@ -77,13 +77,28 @@ func (p *Plugin) initExternalStorage() error {
 		return nil
 	}
 
-	driver := p.temporal.s3Driver
-	if cfg.Driver != externalStorageDriverS3 {
+	var (
+		driver converter.StorageDriver
+		err    error
+	)
+
+	if cfg.Driver == externalStorageDriverS3 {
+		driver, err = newS3StorageDriver(cfg.S3)
+		if err != nil {
+			return errors.E(op, err)
+		}
+	} else {
 		provider, ok := p.temporal.storageDrivers[cfg.Driver]
 		if !ok {
 			return errors.E(op, errors.Errorf("external storage driver %q is not registered", cfg.Driver))
 		}
 		driver = provider.StorageDriver()
+		if driver == nil {
+			return errors.E(op, errors.Errorf("external storage driver %q returned a nil driver", cfg.Driver))
+		}
+		if driver.Name() == "" {
+			return errors.E(op, errors.Errorf("external storage driver %q has an empty name", cfg.Driver))
+		}
 	}
 
 	p.temporal.externalStorage = converter.ExternalStorage{
