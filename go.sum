@@ -302,8 +302,8 @@ go.temporal.io/api v1.64.3/go.mod h1:acM0I9WPuYg8W3Pd9jOZvEgi7mRUttUQ4+e7fowKVnM
 go.temporal.io/sdk v1.12.0/go.mod h1:lSp3lH1lI0TyOsus0arnO3FYvjVXBZGi/G7DjnAnm6o=
 go.temporal.io/sdk v1.52.0 h1:JHkgwaVqDQ07nAQ+lIrwXEnTfcr83hFiJQTJ8av/AzY=
 go.temporal.io/sdk v1.52.0/go.mod h1:7Y12GFTIhBPoejTbjudl2+SLKFn8fXcP0dKGwVqmS14=
-go.temporal.io/sdk/contrib/aws/s3driver v0.3.0 h1:RjpvE8yNnVPevL02ufcmzfGtIc6WrHEO/MdSJrdaCd4=
-go.temporal.io/sdk/contrib/aws/s3driver v0.3.0/go.mod h1:7lELxZBQ51a6FEOLMTEW9zQ5bG4jiexjVaqA7oCv5tc=
+go.temporal.io/sdk/contrib/aws/s3driver v0.4.0 h1:ZNCOP29DjfETJAVFQlFPqYXmiB5A/ylkaeIobChnaEs=
+go.temporal.io/sdk/contrib/aws/s3driver v0.4.0/go.mod h1:wyx46yvvfze/HD/vDkfVoDQHx+zP63/lNd0ii2PM1Dw=
 go.temporal.io/sdk/contrib/aws/s3driver/awssdkv2 v0.3.0 h1:Jqk5vZsdhrNNZ62ISKw6QS6MEzTx6U59Z7ontUM3vDI=
 go.temporal.io/sdk/contrib/aws/s3driver/awssdkv2 v0.3.0/go.mod h1:fxkpsJ+rcvX+98BuVVkR/9GMeMub+vvlGTsNtJdKNGk=
 go.temporal.io/sdk/contrib/sysinfo v0.1.1 h1:qD3zUfN6e0/qOLRpBm7+D39CHeDeF4To8sZckyLi3Ik=

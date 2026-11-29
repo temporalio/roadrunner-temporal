@@ -1,13 +1,20 @@
 package rrtemporal
 
 import (
+	"context"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/roadrunner-temporal/v6/api"
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/sdk/converter"
 )
 
@@ -110,6 +117,99 @@ func TestInitExternalStorage_DisabledWithoutConfig(t *testing.T) {
 
 	require.NoError(t, p.initExternalStorage())
 	assert.Empty(t, p.temporal.externalStorage.Drivers)
+}
+
+func TestNewS3StorageDriver_UsesLimiterAndNamespace(t *testing.T) {
+	srv := newMemoryS3Server(t)
+
+	driver, err := newS3StorageDriver(&S3Storage{
+		Bucket:         "payloads",
+		Region:         "us-east-1",
+		Endpoint:       srv.URL,
+		ForcePathStyle: true,
+		Key:            "test",
+		Secret:         "test",
+	})
+	require.NoError(t, err)
+
+	storeLimiter := &recordingLimiter[*commonpb.Payload]{}
+	input := &commonpb.Payload{
+		Metadata: map[string][]byte{"encoding": []byte("json/plain")},
+		Data:     []byte(`"hello"`),
+	}
+
+	claims, err := driver.Store(converter.StorageDriverStoreContext{
+		Context:   t.Context(),
+		Namespace: "custom-ns",
+		Limiter:   storeLimiter,
+	}, []*commonpb.Payload{input})
+	require.NoError(t, err)
+	require.Len(t, claims, 1)
+	assert.Equal(t, int64(1), storeLimiter.calls.Load())
+	assert.True(t, strings.HasPrefix(claims[0].ClaimData["key"], "v0/ns/custom-ns/d/sha256/"), "got key %q", claims[0].ClaimData["key"])
+
+	retrieveLimiter := &recordingLimiter[converter.StorageDriverClaim]{}
+	out, err := driver.Retrieve(converter.StorageDriverRetrieveContext{
+		Context: t.Context(),
+		Limiter: retrieveLimiter,
+	}, claims)
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	assert.Equal(t, int64(1), retrieveLimiter.calls.Load())
+	assert.Equal(t, input.GetData(), out[0].GetData())
+}
+
+type recordingLimiter[T any] struct {
+	calls atomic.Int64
+}
+
+func (l *recordingLimiter[T]) Permit(_ context.Context, _ T, fn func() error) error {
+	l.calls.Add(1)
+	return fn()
+}
+
+func newMemoryS3Server(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	var mu sync.Mutex
+	objects := make(map[string][]byte)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("HEAD /{bucket}/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		_, ok := objects[r.PathValue("bucket")+"/"+r.PathValue("key")]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("PUT /{bucket}/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		objects[r.PathValue("bucket")+"/"+r.PathValue("key")] = body
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /{bucket}/{key...}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		body, ok := objects[r.PathValue("bucket")+"/"+r.PathValue("key")]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(body)
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 func testPluginWithStorage(storage *ExternalStorage) *Plugin {
