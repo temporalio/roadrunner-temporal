@@ -8,7 +8,10 @@ use Temporal\Client\WorkflowOptions;
 use Temporal\Nexus\Attribute\AsyncOperation;
 use Temporal\Nexus\Attribute\Operation;
 use Temporal\Nexus\Attribute\Service;
+use Temporal\Nexus\Exception\ErrorType;
+use Temporal\Nexus\Exception\HandlerException;
 use Temporal\Nexus\Exception\OperationException;
+use Temporal\Nexus\Exception\RetryBehavior;
 use Temporal\Nexus\Nexus;
 use Temporal\Nexus\WorkflowHandle;
 
@@ -35,6 +38,28 @@ class GreetingService
     public function fail(string $name): string
     {
         throw OperationException::failed("Cannot greet {$name}");
+    }
+
+    #[Operation]
+    public function badRequest(string $name): string
+    {
+        throw HandlerException::create(
+            ErrorType::BadRequest,
+            "Invalid name: {$name}",
+            retryBehavior: RetryBehavior::NonRetryable,
+        );
+    }
+
+    #[Operation]
+    public function cancelOperation(string $name): string
+    {
+        throw OperationException::canceled("Refused {$name}");
+    }
+
+    #[Operation]
+    public function echoHeader(string $name): string
+    {
+        return Nexus::getCurrentOperationContext()->headers->get('x-custom') ?? '';
     }
 
     #[AsyncOperation(output: 'string')]

@@ -2,12 +2,14 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
 	"tests/helpers"
 	"time"
 
+	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/enums/v1"
@@ -23,6 +25,7 @@ func Test_NexusOperationFromWorkflow(t *testing.T) {
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
 	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-nexus.yaml")
+	assert.Equal(t, []string{"GreetingService"}, helpers.GetNexusServices(t))
 	endpoint := createNexusEndpoint(t, s)
 
 	startCaller := func(t *testing.T, operation string) client.WorkflowRun {
@@ -51,6 +54,14 @@ func Test_NexusOperationFromWorkflow(t *testing.T) {
 		s.AssertNotContainsEvent(s.Client, t, w, isOperationStarted)
 	})
 
+	t.Run("headers", func(t *testing.T) {
+		w := startCaller(t, "echoHeader")
+
+		var result string
+		require.NoError(t, w.Get(t.Context(), &result))
+		assert.Equal(t, "world", result)
+	})
+
 	t.Run("async", func(t *testing.T) {
 		w := startCaller(t, "greetAsync")
 
@@ -64,13 +75,64 @@ func Test_NexusOperationFromWorkflow(t *testing.T) {
 		w := startCaller(t, "fail")
 
 		err := w.Get(t.Context(), nil)
-		var nexusErr *temporal.NexusOperationError
-		require.ErrorAs(t, err, &nexusErr)
+		nexusErr, ok := errors.AsType[*temporal.NexusOperationError](err)
+		require.True(t, ok, "expected *temporal.NexusOperationError, got %T: %v", err, err)
 		assert.Equal(t, "GreetingService", nexusErr.Service)
 		assert.Equal(t, "fail", nexusErr.Operation)
-		var appErr *temporal.ApplicationError
-		require.ErrorAs(t, err, &appErr)
+
+		appErr, ok := errors.AsType[*temporal.ApplicationError](err)
+		require.True(t, ok, "expected *temporal.ApplicationError, got %T: %v", err, err)
+		assert.Equal(t, "OperationError", appErr.Type())
 		assert.Equal(t, "Cannot greet world", appErr.Message())
+		assert.NoError(t, appErr.Unwrap(), "operation failure must not double-wrap OperationError")
+	})
+
+	t.Run("handler_failure", func(t *testing.T) {
+		w := startCaller(t, "badRequest")
+
+		err := w.Get(t.Context(), nil)
+		nexusErr, ok := errors.AsType[*temporal.NexusOperationError](err)
+		require.True(t, ok, "expected *temporal.NexusOperationError, got %T: %v", err, err)
+		assert.Equal(t, "GreetingService", nexusErr.Service)
+		assert.Equal(t, "badRequest", nexusErr.Operation)
+
+		handlerErr, ok := errors.AsType[*nexus.HandlerError](err)
+		require.True(t, ok, "expected *nexus.HandlerError, got %T: %v", err, err)
+		assert.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+		assert.Equal(t, nexus.HandlerErrorRetryBehaviorNonRetryable, handlerErr.RetryBehavior)
+		assert.Equal(t, "Invalid name: world", handlerErr.Message)
+		assert.NoError(t, handlerErr.Cause, "handler error must not double-wrap HandlerError")
+	})
+
+	t.Run("operation_canceled", func(t *testing.T) {
+		w := startCaller(t, "cancelOperation")
+
+		err := w.Get(t.Context(), nil)
+		canceledErr, ok := errors.AsType[*temporal.CanceledError](err)
+		require.True(t, ok, "expected *temporal.CanceledError, got %T: %v", err, err)
+		assert.NoError(t, canceledErr.Unwrap(), "canceled operation error must not double-wrap CanceledError")
+
+		var found bool
+		events := s.Client.GetWorkflowHistory(t.Context(), w.GetID(), w.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for events.HasNext() {
+			e, nextErr := events.Next()
+			require.NoError(t, nextErr)
+			attrs := e.GetNexusOperationCanceledEventAttributes()
+			if attrs == nil {
+				continue
+			}
+			found = true
+			f := attrs.GetFailure()
+			require.NotNil(t, f.GetNexusOperationExecutionFailureInfo())
+			assert.Equal(t, "GreetingService", f.GetNexusOperationExecutionFailureInfo().GetService())
+			assert.Equal(t, "cancelOperation", f.GetNexusOperationExecutionFailureInfo().GetOperation())
+			cause := f.GetCause()
+			require.NotNil(t, cause)
+			require.NotNil(t, cause.GetCanceledFailureInfo())
+			assert.Equal(t, "Refused world", cause.GetMessage())
+			assert.Nil(t, cause.GetCause(), "canceled operation failure must not double-wrap CanceledFailureInfo")
+		}
+		require.True(t, found, "expected NexusOperationCanceled event in history")
 	})
 
 	t.Run("cancel", func(t *testing.T) {
@@ -83,7 +145,9 @@ func Test_NexusOperationFromWorkflow(t *testing.T) {
 			events := s.Client.GetWorkflowHistory(t.Context(), w.GetID(), w.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			for events.HasNext() {
 				e, err := events.Next()
-				require.NoError(t, err)
+				if err != nil {
+					return false
+				}
 				if attrs := e.GetNexusOperationScheduledEventAttributes(); attrs != nil {
 					requestID = attrs.GetRequestId()
 				}
@@ -94,8 +158,8 @@ func Test_NexusOperationFromWorkflow(t *testing.T) {
 
 		require.NoError(t, s.Client.CancelWorkflow(t.Context(), w.GetID(), w.GetRunID()))
 
-		var canceledErr *temporal.CanceledError
-		require.ErrorAs(t, w.Get(t.Context(), nil), &canceledErr)
+		_, ok := errors.AsType[*temporal.CanceledError](w.Get(t.Context(), nil))
+		require.True(t, ok)
 
 		handler, err := s.Client.DescribeWorkflowExecution(t.Context(), requestID, "")
 		require.NoError(t, err)
