@@ -141,8 +141,8 @@ func startContainer(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, cfgP
 	}()
 }
 
-func NewTestServerWithExternalStorage(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, configPath string, storage converter.ExternalStorage) *TestServer {
-	startContainer(t, stopCh, wg, configPath, &logger.Plugin{})
+func NewTestServerWithExternalStorage(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, configPath string, storage converter.ExternalStorage, plugins ...any) *TestServer {
+	startContainer(t, stopCh, wg, configPath, append([]any{&logger.Plugin{}}, plugins...)...)
 	return dialWithExternalStorage(t, temporalClient.ConnectionOptions{}, storage)
 }
 

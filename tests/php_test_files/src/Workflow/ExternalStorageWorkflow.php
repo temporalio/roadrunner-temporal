@@ -17,10 +17,6 @@ class ExternalStorageWorkflow
     public function handler(
         string $input
     ): iterable {
-        if ($input !== \str_repeat('x', ExternalStorageActivity::SIZE)) {
-            return 'the workflow input is not resolved';
-        }
-
         $activity = Workflow::newActivityStub(
             ExternalStorageActivity::class,
             ActivityOptions::new()
@@ -30,6 +26,8 @@ class ExternalStorageWorkflow
                 )
         );
 
-        return yield $activity->echo($input);
+        $result = yield $activity->echo($input);
+
+        return 'wf:' . $result;
     }
 }
