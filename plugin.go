@@ -95,6 +95,12 @@ type Plugin struct {
 	eventBus events.EventBus
 	events   chan events.Event
 	stopCh   chan struct{}
+
+	lambdaMode   bool
+	lambdaCancel atomic.Pointer[context.CancelFunc]
+	invocationMu sync.Mutex
+	stopped      bool
+	inInvocation bool
 }
 
 func (p *Plugin) Init(cfg api.Configurer, log Logger, server api.Server) error {
@@ -184,6 +190,8 @@ func (p *Plugin) Serve() chan error {
 		return errCh
 	}
 
+	p.lambdaMode = os.Getenv(lambdaRuntimeAPIEnv) != ""
+
 	err = p.initPool()
 	if err != nil {
 		errCh <- errors.E(op, err)
@@ -196,12 +204,12 @@ func (p *Plugin) Serve() chan error {
 		return errCh
 	}
 
-	lambdaMode := os.Getenv(lambdaRuntimeAPIEnv) != ""
-	if lambdaMode {
-		p.log.Info("lambda runtime detected, the workers are cycled per invocation")
-		p.stopTemporalWorkersLocked()
+	if p.lambdaMode {
+		p.log.Info("lambda runtime detected, cycling workers per invocation")
+		lambdaCtx, cancel := context.WithCancel(context.Background())
+		p.lambdaCancel.Store(new(cancel))
 
-		go p.serveLambda()
+		go p.serveLambda(lambdaCtx)
 	}
 
 	go func() {
@@ -222,7 +230,7 @@ func (p *Plugin) Serve() chan error {
 				switch strings.Contains(ev.Message(), strconv.Itoa(p.wwPID)) {
 				// stopped workflow worker -> full reset
 				case true:
-					if lambdaMode {
+					if p.lambdaMode {
 						p.log.Debug("workflow worker stopped between invocations, purging the sticky cache",
 							"message", ev.Message())
 						p.mu.Lock()
@@ -253,11 +261,17 @@ func (p *Plugin) Serve() chan error {
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
+	if cancel := p.lambdaCancel.Load(); cancel != nil {
+		(*cancel)()
+	}
+
 	doneCh := make(chan struct{}, 1)
 
 	go func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+
+		p.stopped = true
 
 		// stop events
 		p.eventBus.Unsubscribe(p.id)
@@ -266,9 +280,7 @@ func (p *Plugin) Stop(ctx context.Context) error {
 
 		// stop receiving tasks: polling must stop before the pools are destroyed,
 		// otherwise a retiring worker can accept a queued task while the pools are draining
-		for i := 0; i < len(p.temporal.workers); i++ {
-			p.temporal.workers[i].Stop()
-		}
+		p.stopTemporalWorkersLocked()
 
 		// destroy worker pools
 		// WP
@@ -381,11 +393,8 @@ func (p *Plugin) startWorkers(wfDef *aggregatedpool.Workflow, actDef *aggregated
 		return err
 	}
 
-	for i := range workers {
-		err = workers[i].Start()
-		if err != nil {
-			return err
-		}
+	if err := startWorkerSlice(workers); err != nil {
+		return err
 	}
 
 	p.temporal.workers = workers

@@ -114,17 +114,22 @@ func (p *Plugin) initPool() error {
 		return err
 	}
 
-	err = p.startWorkers(wfDef, actDef, aggregatedpool.NewNexusHandler(codec, ap, p.log, p.config.Namespace), wi)
-	if err != nil {
-		return err
-	}
-
 	p.temporal.rrWorkflowDef.Store(wfDef)
 	p.temporal.rrActivityDef.Store(actDef)
 	p.codec = codec
 	p.temporal.workerInfo = wi
+	p.temporal.activities = ActivitiesInfo(wi)
+	p.temporal.workflows = WorkflowsInfo(wi)
+	p.temporal.nexusServices = NexusServicesInfo(wi)
 	p.actP = ap
 	p.wfP = wp
+
+	if !p.lambdaMode {
+		err = p.startWorkers(wfDef, actDef, aggregatedpool.NewNexusHandler(codec, ap, p.log, p.config.Namespace), wi)
+		if err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
