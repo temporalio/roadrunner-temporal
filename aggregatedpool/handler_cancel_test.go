@@ -94,23 +94,33 @@ func TestHandleCancel_PushesCauseFromEnvironment(t *testing.T) {
 }
 
 func TestHandleMessage_ForwardsCancelExternalWorkflowReason(t *testing.T) {
-	env := &cancelStubEnv{}
-	wp := newCancelTestWorkflow(env)
+	for _, tc := range []struct {
+		name   string
+		reason string
+	}{
+		{name: "with reason", reason: "because"},
+		{name: "without reason", reason: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &cancelStubEnv{}
+			wp := newCancelTestWorkflow(env)
 
-	require.NoError(t, wp.handleMessage(&internal.Message{
-		ID: 1,
-		Command: &internal.CancelExternalWorkflow{
-			Namespace:  "ns",
-			WorkflowID: "wf-1",
-			RunID:      "run-2",
-			Reason:     "because",
-		},
-	}))
+			require.NoError(t, wp.handleMessage(&internal.Message{
+				ID: 1,
+				Command: &internal.CancelExternalWorkflow{
+					Namespace:  "ns",
+					WorkflowID: "wf-1",
+					RunID:      "run-2",
+					Reason:     tc.reason,
+				},
+			}))
 
-	require.Equal(t, "ns", env.externalNamespace)
-	require.Equal(t, "wf-1", env.externalWorkflowID)
-	require.Equal(t, "run-2", env.externalRunID)
-	require.Equal(t, "because", env.externalReason)
+			require.Equal(t, "ns", env.externalNamespace)
+			require.Equal(t, "wf-1", env.externalWorkflowID)
+			require.Equal(t, "run-2", env.externalRunID)
+			require.Equal(t, tc.reason, env.externalReason)
+		})
+	}
 }
 
 func TestHandleMessage_ChildWorkflowCancelCarriesNoInventedReason(t *testing.T) {

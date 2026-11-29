@@ -162,3 +162,88 @@ func TestCommandName_RejectsPHPToGoNexusCommands(t *testing.T) {
 		})
 	}
 }
+
+func TestEncodeCancelWorkflow(t *testing.T) {
+	tests := []struct {
+		name    string
+		cmd     internal.CancelWorkflow
+		wantOpt string
+	}{
+		{
+			name:    "with cause",
+			cmd:     internal.CancelWorkflow{RunID: "run-1", Cause: "because"},
+			wantOpt: `{"runId":"run-1","cause":"because"}`,
+		},
+		{
+			name:    "without cause",
+			cmd:     internal.CancelWorkflow{RunID: "run-1"},
+			wantOpt: `{"runId":"run-1"}`,
+		},
+	}
+
+	c := NewCodec(slog.Default(), converter.GetDefaultDataConverter())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &payload.Payload{}
+			require.NoError(t, c.Encode(&internal.Context{}, p, &internal.Message{ID: 1, Command: tt.cmd}))
+
+			frame := &protocolV1.Frame{}
+			require.NoError(t, proto.Unmarshal(p.Body, frame))
+			require.Len(t, frame.Messages, 1)
+			require.Equal(t, "CancelWorkflow", frame.Messages[0].Command)
+			require.JSONEq(t, tt.wantOpt, string(frame.Messages[0].Options))
+		})
+	}
+}
+
+func TestDecodeCancelExternalWorkflow(t *testing.T) {
+	tests := []struct {
+		name    string
+		options string
+		want    internal.CancelExternalWorkflow
+	}{
+		{
+			name:    "with reason",
+			options: `{"namespace":"ns","workflowID":"wf-1","runID":"run-1","reason":"because"}`,
+			want: internal.CancelExternalWorkflow{
+				Namespace:  "ns",
+				WorkflowID: "wf-1",
+				RunID:      "run-1",
+				Reason:     "because",
+			},
+		},
+		{
+			name:    "without reason",
+			options: `{"namespace":"ns","workflowID":"wf-1","runID":"run-1"}`,
+			want: internal.CancelExternalWorkflow{
+				Namespace:  "ns",
+				WorkflowID: "wf-1",
+				RunID:      "run-1",
+			},
+		},
+		{
+			name:    "null reason",
+			options: `{"namespace":"ns","workflowID":"wf-1","runID":"run-1","reason":null}`,
+			want: internal.CancelExternalWorkflow{
+				Namespace:  "ns",
+				WorkflowID: "wf-1",
+				RunID:      "run-1",
+			},
+		},
+	}
+
+	c := NewCodec(slog.Default(), converter.GetDefaultDataConverter())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := proto.Marshal(&protocolV1.Frame{Messages: []*protocolV1.Message{
+				{Command: "CancelExternalWorkflow", Options: []byte(tt.options)},
+			}})
+			require.NoError(t, err)
+
+			var out []*internal.Message
+			require.NoError(t, c.Decode(&payload.Payload{Body: body}, &out))
+			require.Len(t, out, 1)
+			require.Equal(t, &tt.want, out[0].Command)
+		})
+	}
+}
