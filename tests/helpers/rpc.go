@@ -75,6 +75,19 @@ func GetWorkflows(t *testing.T) []string {
 	return res
 }
 
+func GetNexusServices(t *testing.T) []string {
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.1:6001")
+	assert.NoError(t, err)
+	c := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
+
+	var res []string
+
+	err = c.Call("temporal.GetNexusServiceNames", true, &res)
+	assert.NoError(t, err)
+
+	return res
+}
+
 // GetStatsd returns the counters from the statsd admin port.
 func GetStatsd(ctx context.Context) (string, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", "127.0.0.1:8126")
@@ -112,6 +125,7 @@ func DownloadWFHistory(address, wid, rid, wname, path string) func(t *testing.T)
 		resp := &protoApi.ReplayResponse{}
 		err = client.Call(download, req, resp)
 		require.NoError(t, err)
+		require.Zero(t, resp.GetStatus().GetCode(), resp.GetStatus().GetMessage())
 	}
 }
 
@@ -130,5 +144,6 @@ func ReplayFromJSON(address, path, wname string) func(t *testing.T) {
 		resp := &protoApi.ReplayResponse{}
 		err = client.Call(replay, req, resp)
 		require.NoError(t, err)
+		require.Zero(t, resp.GetStatus().GetCode(), resp.GetStatus().GetMessage())
 	}
 }

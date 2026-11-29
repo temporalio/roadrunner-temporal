@@ -3,7 +3,9 @@ package rrtemporal
 import (
 	"context"
 	stderr "errors"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	commonV1 "github.com/roadrunner-server/api-go/v6/common/v1"
@@ -103,6 +105,15 @@ func (r *rpc) GetWorkflowNames(_ bool, out *[]string) error {
 	for k := range r.plugin.temporal.workflows {
 		*out = append(*out, k)
 	}
+
+	return nil
+}
+
+func (r *rpc) GetNexusServiceNames(_ bool, out *[]string) error {
+	r.plugin.mu.RLock()
+	defer r.plugin.mu.RUnlock()
+
+	*out = slices.AppendSeq(*out, maps.Keys(r.plugin.temporal.nexusServices))
 
 	return nil
 }
@@ -384,7 +395,16 @@ func (r *rpc) newReplayer(name string) (worker.WorkflowReplayer, *commonV1.Statu
 		}
 	}
 
-	replayer := worker.NewWorkflowReplayer()
+	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
+		ExternalStorage: r.plugin.temporal.externalStorage,
+	})
+	if err != nil {
+		return nil, &commonV1.Status{
+			Code:    int32(codes.Internal),
+			Message: err.Error(),
+		}
+	}
+
 	replayer.RegisterWorkflowWithOptions(wfDef, workflow.RegisterOptions{Name: name})
 	return replayer, nil
 }
