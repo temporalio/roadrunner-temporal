@@ -22,24 +22,11 @@ if ($boots !== false && $boots !== '') {
 class LambdaProbeActivity
 {
     #[ActivityMethod]
-    public function noop(): void {}
-
-    #[ActivityMethod]
     public function slow(int $seconds): string
     {
         \sleep($seconds);
 
         return 'drained';
-    }
-}
-
-#[WorkflowInterface]
-class LambdaProbeWorkflow
-{
-    #[WorkflowMethod(name: 'LambdaProbeWorkflow')]
-    public function handler()
-    {
-        return 'ok';
     }
 }
 
@@ -60,7 +47,7 @@ class LambdaSlowWorkflow
 
 $factory = WorkerFactory::create();
 $factory->newWorker('default')
-    ->registerWorkflowTypes(LambdaProbeWorkflow::class, LambdaSlowWorkflow::class)
+    ->registerWorkflowTypes(LambdaSlowWorkflow::class)
     ->registerActivityImplementations(new LambdaProbeActivity());
 
 $factory->run();
