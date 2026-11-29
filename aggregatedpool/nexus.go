@@ -18,10 +18,10 @@ import (
 	"go.temporal.io/sdk/temporal"
 )
 
-// Type Go and Java handlers put on a failed operation error.
+// nexusOperationErrorType is the ApplicationFailure type for failed Nexus operations.
 const nexusOperationErrorType = "OperationError"
 
-// NexusHandler forwards handler-side Nexus Start and Cancel calls to PHP through the activity pool.
+// NexusHandler sends Nexus Start and Cancel tasks to PHP through the activity pool.
 type NexusHandler struct {
 	codec     api.Codec
 	pool      api.Pool
@@ -110,7 +110,7 @@ func (op *nexusOperation) Cancel(ctx context.Context, token string, options nexu
 	return nil
 }
 
-// CreateNexusService builds a nexus.Service with pass-through operations.
+// CreateNexusService creates a nexus.Service that forwards each operation to PHP.
 func (h *NexusHandler) CreateNexusService(taskQueue, serviceName string, operationNames []string) (*nexus.Service, error) {
 	svc := nexus.NewService(serviceName)
 	ops := make([]nexus.RegisterableOperation, 0, len(operationNames))
@@ -130,7 +130,7 @@ func (h *NexusHandler) CreateNexusService(taskQueue, serviceName string, operati
 	return svc, nil
 }
 
-// roundTrip encodes msg, runs it on the worker pool, and decodes the single reply message.
+// roundTrip sends msg to the worker pool and decodes one reply message.
 func (h *NexusHandler) roundTrip(ctx context.Context, taskQueue string, msg *internal.Message, what string) (*internal.Message, error) {
 	pl := getPld()
 	defer putPld(pl)
@@ -244,8 +244,7 @@ func forwardNexusLinks(ctx context.Context, links []internal.NexusLink, log *slo
 	nexus.AddHandlerLinks(ctx, out...)
 }
 
-// nexusErrorFromFailure converts a Temporal Failure from PHP into the Go SDK
-// error type expected by handleStartOperation.
+// nexusErrorFromFailure converts a Temporal Failure from PHP into the Go SDK error type for StartOperation.
 func nexusErrorFromFailure(f *failurepb.Failure) error {
 	fc := temporal.GetDefaultFailureConverter()
 	if f.GetCanceledFailureInfo() != nil {

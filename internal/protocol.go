@@ -50,15 +50,15 @@ const (
 	cancelCommand = "Cancel"
 	panicCommand  = "Panic"
 
-	// Nexus commands: Go -> PHP (handler side)
+	// Handler-side Nexus commands sent from Go to PHP.
 	invokeNexusOperationCommand = "InvokeNexusOperation"
 	cancelNexusOperationCommand = "CancelNexusOperation"
 
-	// Nexus commands: PHP → Go (caller side from workflow)
+	// Caller-side Nexus commands sent from PHP to Go.
 	executeNexusOperationCommand    = "ExecuteNexusOperation"
 	getNexusOperationStartedCommand = "GetNexusOperationStarted"
 
-	// Nexus reply commands: PHP → Go (handler-side success reply)
+	// Handler-side Nexus reply command sent from PHP to Go.
 	nexusOperationStartedCommand = "NexusOperationStarted"
 )
 
@@ -353,13 +353,13 @@ type Panic struct {
 	Message string `json:"message"`
 }
 
-// NexusLink is the JSON wire form of nexus.Link.
+// NexusLink is the JSON wire format for nexus.Link.
 type NexusLink struct {
 	URL  string `json:"url"`
 	Type string `json:"type"`
 }
 
-// InvokeNexusOperation: Go -> PHP, handler-side Nexus task dispatch.
+// InvokeNexusOperation starts a Nexus operation on a PHP worker.
 type InvokeNexusOperation struct {
 	Service         string            `json:"service"`
 	Operation       string            `json:"operation"`
@@ -372,52 +372,52 @@ type InvokeNexusOperation struct {
 	Links           []NexusLink       `json:"links,omitempty"`
 }
 
-// CancelNexusOperation: Go -> PHP, cancel an async business operation by token.
+// CancelNexusOperation cancels an async Nexus operation on a PHP worker.
 type CancelNexusOperation struct {
 	Service        string `json:"service"`
 	Operation      string `json:"operation"`
 	Namespace      string `json:"namespace,omitempty"`
 	TaskQueue      string `json:"taskQueue,omitempty"`
 	OperationToken string `json:"operationToken"`
-	// Raw HTTP-style headers from the caller's cancel request, propagated to the
-	// handler's OperationContext. Symmetric with ExecuteNexusOperation.NexusHeaders.
+	// Headers holds the HTTP headers from the caller cancel request.
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
-// NexusOperationStarted: PHP→Go reply to InvokeNexusOperation success.
-// Async=false → sync (payload in Message.Payloads); Async=true → Token holds the operation token.
+// NexusOperationStarted carries a successful handler reply from PHP.
+// Sync replies set Async to false and put the result in Message.Payloads.
+// Async replies set Async to true and put the operation token in Token.
 type NexusOperationStarted struct {
 	Async bool        `json:"async"`
 	Token string      `json:"token,omitempty"`
 	Links []NexusLink `json:"links,omitempty"`
 }
 
-// NexusOperationOptions is the PHP options DTO for ExecuteNexusOperation.
+// NexusOperationOptions holds workflow options for ExecuteNexusOperation.
 type NexusOperationOptions struct {
-	// ScheduleToCloseTimeout is in nanoseconds to match PHP DateIntervalType encoding.
+	// ScheduleToCloseTimeout uses nanoseconds to match PHP DateIntervalType encoding.
 	ScheduleToCloseTimeout time.Duration `json:"scheduleToCloseTimeout,omitzero"`
-	// ScheduleToStartTimeout is the maximum wait time before a handler starts the operation. Requires Temporal Server 1.31.0+.
+	// ScheduleToStartTimeout limits wait time before a handler starts the operation. Requires Temporal Server 1.31.0 or later.
 	ScheduleToStartTimeout time.Duration `json:"scheduleToStartTimeout,omitzero"`
-	// StartToCloseTimeout is the maximum run time for an async operation after start. Requires Temporal Server 1.31.0+.
+	// StartToCloseTimeout limits run time for an async operation after start. Requires Temporal Server 1.31.0 or later.
 	StartToCloseTimeout time.Duration `json:"startToCloseTimeout,omitzero"`
 	// CancellationType: 0=Unspecified, 1=Abandon, 2=TryCancel, 3=WaitRequested, 4=WaitCompleted.
 	CancellationType int `json:"cancellationType,omitzero"`
-	// Summary is a single-line description recorded in command user metadata.
+	// Summary sets a single-line description in command user metadata.
 	Summary string `json:"summary,omitempty"`
 }
 
-// NexusStartEnvelope is the payload returned for GetNexusOperationStarted.
+// NexusStartEnvelope is the response payload for GetNexusOperationStarted.
 type NexusStartEnvelope struct {
 	Async bool   `json:"async"`
 	Token string `json:"token,omitempty"`
 }
 
-// GetNexusOperationStarted: PHP -> Go, wait for the start result of a caller-side Nexus operation.
+// GetNexusOperationStarted waits for the start result of a caller-side Nexus operation.
 type GetNexusOperationStarted struct {
 	ID uint64 `json:"id"`
 }
 
-// ExecuteNexusOperation: PHP -> Go, workflow calling a Nexus operation.
+// ExecuteNexusOperation starts a Nexus operation from a PHP workflow.
 type ExecuteNexusOperation struct {
 	Endpoint     string                `json:"endpoint"`
 	Service      string                `json:"service"`

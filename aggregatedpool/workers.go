@@ -112,8 +112,7 @@ func registerWorkflow(register func(), name, taskQueue string) (err error) {
 	return nil
 }
 
-// registerNexusService converts a panic from the SDK's Nexus registration (invalid
-// or duplicate names supplied by the PHP worker at runtime) into a clean init error.
+// registerNexusService recovers panics from SDK Nexus service registration and returns an error.
 func registerNexusService(register func(), service, taskQueue string) (err error) {
 	defer func() {
 		r := recover()

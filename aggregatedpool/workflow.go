@@ -59,15 +59,14 @@ type Workflow struct {
 	callbacks    []func()
 	canceller    *canceller.Canceller
 	inLoop       uint32
-	// set when a response was queued from a callback that fired inline during
-	// dispatch; such a response is flushed once the current batch is drained.
+	// pendingFlush is true when an inline callback queues a response during dispatch.
 	pendingFlush bool
 
 	// updates
 	updateCompleteCb map[string]func(res *internal.Message)
 	updateValidateCb map[string]func(res *internal.Message)
 
-	// caller-side: ExecuteNexusOperation message ID → (token, err) start ack.
+	// nexusStarted maps an ExecuteNexusOperation message ID to its start token or error.
 	nexusStarted *registry.NexusStartedRegistry
 
 	log *slog.Logger
@@ -287,10 +286,8 @@ func (wp *Workflow) OnWorkflowTaskStarted(t time.Duration) {
 	}
 }
 
-// deliverInline reports whether a callback may push its response right now
-// instead of deferring it to the next workflow task. A response pushed inline
-// during dispatch has no flush of its own, so it is marked as pending here and
-// flushed by drainPipeline once the whole batch is handled.
+// deliverInline reports whether the workflow loop is active and can queue a response immediately.
+// It sets pendingFlush so drainPipeline flushes the queued response after the current batch finishes.
 func (wp *Workflow) deliverInline() bool {
 	if atomic.LoadUint32(&wp.inLoop) != 1 {
 		return false
@@ -301,9 +298,7 @@ func (wp *Workflow) deliverInline() bool {
 	return true
 }
 
-// drainPipeline handles every queued message, then flushes any response that a
-// callback queued inline during that dispatch, which in turn may bring new
-// messages to handle.
+// drainPipeline processes all queued messages and flushes responses queued by inline callbacks.
 func (wp *Workflow) drainPipeline() error {
 	for {
 		for len(wp.pipeline) > 0 {

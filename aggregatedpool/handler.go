@@ -536,7 +536,7 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 			startedCb,
 		)
 
-		// ExecuteNexusOperation returns 0 after invoking the completion callback inline on metadata error.
+		// ExecuteNexusOperation returns 0 when metadata encoding fails and runs the completion callback inline.
 		if nexusSeq == 0 {
 			if inlineErr != nil {
 				wp.nexusStarted.Push(msg.ID, "", inlineErr)
@@ -559,7 +559,7 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 	case *internal.GetNexusOperationStarted:
 		wp.log.Debug("get nexus operation started", "ID", msg.ID, "startID", command.ID)
 
-		// Discard on consume so a fast operation completing before GetNexusOperationStarted does not hang Listen.
+		// Discard the entry after consumption so a fast operation stays available until PHP requests it.
 		wp.nexusStarted.Listen(command.ID, func(token string, err error) {
 			defer wp.nexusStarted.Discard(command.ID)
 			wp.pendingFlush = true

@@ -492,12 +492,12 @@ func TestWorkflow_ExecuteNexusOperation_InlineFailureDoesNotRegisterCancellerOrH
 	})
 	require.NoError(t, err)
 
-	// Canceling after inline failure must not call RequestCancelNexusOperation(0).
+	// Cancel must skip RequestCancelNexusOperation(0) after an inline failure.
 	require.NoError(t, wp.canceller.Cancel(10))
 	assert.Empty(t, env.canceledSeqs)
 	assert.Empty(t, env.abandonedSeq)
 
-	// GetNexusOperationStarted must resolve with the inline error rather than hang.
+	// GetNexusOperationStarted must return the inline error immediately.
 	err = wp.handleMessage(&internal.Message{
 		ID:      11,
 		Command: &internal.GetNexusOperationStarted{ID: 10},
@@ -651,7 +651,7 @@ func TestWorkflow_ExecuteNexusOperation_StartEnvelopeAndCompletionPayloads(t *te
 				},
 			}))
 
-			// Started arrives before GetNexusOperationStarted (inline listen path).
+			// Deliver the start callback before GetNexusOperationStarted arrives.
 			gotStarted(tc.token, nil)
 			wp.pendingFlush = false
 

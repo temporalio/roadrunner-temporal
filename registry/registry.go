@@ -6,17 +6,16 @@ import (
 	bindings "go.temporal.io/sdk/internalbindings"
 )
 
-// Registry stores at most one (value, err) entry per uint64 ID and at most one
-// listener per ID. Push delivers to a registered listener (if any); Listen
-// fires immediately if a Push has already happened for that ID, otherwise it
-// waits for the next Push.
+// Registry stores one (value, err) entry and one listener per uint64 ID.
+// Push delivers to a registered listener.
+// Listen runs immediately if a value already exists for the ID, or waits for the next Push.
 type Registry[T any] struct {
 	sync.Mutex
 	ids       sync.Map
 	listeners sync.Map
 }
 
-// ListenerFunc is invoked once per ID with the delivered (value, err) pair.
+// ListenerFunc handles one (value, err) result for an ID.
 type ListenerFunc[T any] func(value T, err error)
 
 type entry[T any] struct {
@@ -46,21 +45,19 @@ func (c *Registry[T]) Push(id uint64, value T, err error) {
 	}
 }
 
-// Discard drops any stored entry and listener for id. Idempotent; safe to call
-// when nothing is registered. Owners of an ID call this once they know no
-// further Push or Listen for that ID is meaningful — e.g. when the wrapping
-// operation has fully completed — to bound memory growth.
+// Discard deletes any stored entry and listener for id.
+// Callers invoke Discard when the ID is no longer needed to bound memory use.
 func (c *Registry[T]) Discard(id uint64) {
 	c.ids.Delete(id)
 	c.listeners.Delete(id)
 }
 
-// IDRegistry used to gain access to child workflow ids after they become available via callback result.
+// IDRegistry stores child workflow execution IDs until listeners consume them.
 type IDRegistry = Registry[bindings.WorkflowExecution]
 
-// Listener is the listener type for IDRegistry.
+// Listener is the callback type for IDRegistry.
 type Listener = ListenerFunc[bindings.WorkflowExecution]
 
-// NexusStartedRegistry maps an ExecuteNexusOperation message ID to the started-callback
-// result (token, err). The token is non-empty for an async start and empty for a sync one.
+// NexusStartedRegistry maps an ExecuteNexusOperation message ID to its start token or error.
+// Async starts store a non-empty token; sync starts store an empty token.
 type NexusStartedRegistry = Registry[string]
