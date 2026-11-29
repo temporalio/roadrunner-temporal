@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/roadrunner-server/events"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
@@ -421,4 +422,68 @@ func TestHandleInvocation_SerializesConcurrentCalls(t *testing.T) {
 
 	cancel2()
 	require.Error(t, <-err2Ch)
+}
+
+func TestHandleWorkerStoppedEvent_Lambda(t *testing.T) {
+	cases := []struct {
+		name          string
+		wwPID         int64
+		message       string
+		activeWorkers bool
+		expectLog     string
+	}{
+		{
+			name:          "workflow worker stopped during invocation keeps active workers polling",
+			wwPID:         1234,
+			message:       "process exited, pid: 1234",
+			activeWorkers: true,
+			expectLog:     "workflow worker stopped during invocation, purging sticky cache",
+		},
+		{
+			name:          "workflow worker stopped between invocations leaves workers nil",
+			wwPID:         1234,
+			message:       "process exited, pid: 1234",
+			activeWorkers: false,
+			expectLog:     "workflow worker stopped between invocations, updated workflow worker pid",
+		},
+		{
+			name:          "activity worker stopped does not stop active workers",
+			wwPID:         1234,
+			message:       "process exited, pid: 5678",
+			activeWorkers: true,
+			expectLog:     "activity worker stopped, replaced by the pool",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			log := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			p := &Plugin{
+				log:        log,
+				lambdaMode: true,
+				temporal:   &temporal{},
+			}
+			p.wwPID.Store(tc.wwPID)
+
+			var active *stubTemporalWorker
+			if tc.activeWorkers {
+				active = &stubTemporalWorker{}
+				p.temporal.workers = []worker.Worker{active}
+			}
+
+			ev := events.NewEvent(events.EventWorkerStopped, pluginName, tc.message)
+			require.NoError(t, p.handleWorkerStoppedEvent(ev))
+
+			if tc.activeWorkers {
+				assert.Equal(t, int32(0), active.stopped.Load())
+				assert.Len(t, p.temporal.workers, 1)
+			} else {
+				assert.Nil(t, p.temporal.workers)
+			}
+
+			assert.Contains(t, logs.String(), tc.expectLog)
+		})
+	}
 }

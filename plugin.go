@@ -88,7 +88,7 @@ type Plugin struct {
 	apiKey atomic.Pointer[string]
 
 	id        string
-	wwPID     int
+	wwPID     atomic.Int64
 	rrVersion string
 	temporal  *temporal
 
@@ -216,39 +216,9 @@ func (p *Plugin) Serve() chan error {
 		for {
 			select {
 			case ev := <-p.events:
-				// The pool's worker-watcher already re-allocated a replacement for the
-				// dead worker before emitting this event. Activity workers are stateless
-				// and their tasks are retried by the Temporal server, so the replacement
-				// is enough. Only the stateful workflow worker needs a full reset (purge
-				// the sticky workflow cache and replay).
-				//
-				// The watcher message is "process exited, pid: <PID>". A workflow-worker
-				// death always contains its PID, so it always matches; the only
-				// imperfection is that an activity PID which contains the WF PID as a
-				// substring also triggers a full reset - a harmless over-reset, never a
-				// missed workflow-worker death.
-				switch strings.Contains(ev.Message(), strconv.Itoa(p.wwPID)) {
-				// stopped workflow worker -> full reset
-				case true:
-					if p.lambdaMode {
-						p.log.Debug("workflow worker stopped between invocations, purging the sticky cache",
-							"message", ev.Message())
-						p.mu.Lock()
-						p.stopTemporalWorkersLocked()
-						p.mu.Unlock()
-
-						continue
-					}
-
-					p.log.Debug("workflow worker stopped, resetting", "message", ev.Message())
-					errR := p.Reset()
-					if errR != nil {
-						errCh <- errors.E(op, errors.Errorf("error during reset: %#v, event: %s", errR, ev.Message()))
-						return
-					}
-				// stopped one of the activity workers -> already replaced by the pool, nothing to do
-				case false:
-					p.log.Debug("activity worker stopped, replaced by the pool", "message", ev.Message())
+				if err := p.handleWorkerStoppedEvent(ev); err != nil {
+					errCh <- err
+					return
 				}
 
 			case <-p.stopCh:
@@ -258,6 +228,66 @@ func (p *Plugin) Serve() chan error {
 	}()
 
 	return errCh
+}
+
+// handleWorkerStoppedEvent handles worker-stop notifications from the pool watcher.
+func (p *Plugin) handleWorkerStoppedEvent(ev events.Event) error {
+	const op = errors.Op("temporal_plugin_serve")
+
+	// The pool's worker-watcher already re-allocated a replacement for the
+	// dead worker before emitting this event. Activity workers are stateless
+	// and their tasks are retried by the Temporal server, so the replacement
+	// is enough. Only the stateful workflow worker needs a sticky-cache purge
+	// or full reset.
+	//
+	// The watcher message is "process exited, pid: <PID>". A workflow-worker
+	// death always contains its PID, so it always matches; the only
+	// imperfection is that an activity PID which contains the WF PID as a
+	// substring also matches - a harmless over-reset, never a missed
+	// workflow-worker death.
+	switch strings.Contains(ev.Message(), strconv.FormatInt(p.wwPID.Load(), 10)) {
+	case true:
+		if p.lambdaMode {
+			p.handleLambdaWorkflowWorkerStop(ev.Message())
+			return nil
+		}
+
+		p.log.Debug("workflow worker stopped, resetting", "message", ev.Message())
+		if errR := p.Reset(); errR != nil {
+			return errors.E(op, errors.Errorf("error during reset: %#v, event: %s", errR, ev.Message()))
+		}
+	case false:
+		p.log.Debug("activity worker stopped, replaced by the pool", "message", ev.Message())
+	}
+
+	return nil
+}
+
+// handleLambdaWorkflowWorkerStop refreshes the tracked workflow worker PID and purges
+// the sticky cache without stopping active Temporal workers during an invocation.
+func (p *Plugin) handleLambdaWorkflowWorkerStop(message string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.wfP != nil {
+		if wfWorkers := p.wfP.Workers(); len(wfWorkers) > 0 {
+			p.wwPID.Store(wfWorkers[0].Pid())
+		}
+	}
+
+	if len(p.temporal.workers) > 0 {
+		p.log.Debug("workflow worker stopped during invocation, purging sticky cache",
+			"message", message,
+			"pid", p.wwPID.Load(),
+		)
+		worker.PurgeStickyWorkflowCache()
+		return
+	}
+
+	p.log.Debug("workflow worker stopped between invocations, updated workflow worker pid",
+		"message", message,
+		"pid", p.wwPID.Load(),
+	)
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
@@ -346,11 +376,7 @@ func (p *Plugin) Reset() error {
 	p.log.Info("reset signal received, resetting activity and workflow worker pools")
 
 	// stop temporal workers
-	for i := 0; i < len(p.temporal.workers); i++ {
-		p.temporal.workers[i].Stop()
-	}
-
-	p.temporal.workers = nil
+	p.stopTemporalWorkersLocked()
 	worker.PurgeStickyWorkflowCache()
 
 	ctxW, cancelW := context.WithTimeout(context.Background(), time.Second*30)
@@ -366,7 +392,7 @@ func (p *Plugin) Reset() error {
 		return errors.E(op, errors.Str("failed to allocate a workflow worker"))
 	}
 
-	p.wwPID = int(p.wfP.Workers()[0].Pid())
+	p.wwPID.Store(p.wfP.Workers()[0].Pid())
 
 	ctxA, cancelA := context.WithTimeout(context.Background(), time.Second*30)
 	defer cancelA()
@@ -377,9 +403,22 @@ func (p *Plugin) Reset() error {
 	p.log.Info("activity pool restarted")
 
 	// get worker info
-	wi, err := WorkerInfo(p.codec, p.wfP, p.rrVersion, p.wwPID)
+	wi, err := WorkerInfo(p.codec, p.wfP, p.rrVersion, int(p.wwPID.Load()))
 	if err != nil {
 		return err
+	}
+
+	p.temporal.workerInfo = wi
+	p.temporal.activities = ActivitiesInfo(wi)
+	p.temporal.workflows = WorkflowsInfo(wi)
+	p.temporal.nexusServices = NexusServicesInfo(wi)
+
+	if p.lambdaMode {
+		if !p.inInvocation {
+			return nil
+		}
+
+		return p.startTemporalWorkersLocked(p.config.Lambda.GracefulTimeout)
 	}
 
 	return p.startWorkers(p.getWfDef(), p.getActDef(), aggregatedpool.NewNexusHandler(p.codec, p.actP, p.log, p.config.Namespace), wi)

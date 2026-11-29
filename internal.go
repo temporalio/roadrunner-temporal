@@ -95,12 +95,12 @@ func (p *Plugin) initPool() error {
 
 	// set all fields
 	// we have only 1 worker for the workflow pool
-	p.wwPID = int(wp.Workers()[0].Pid())
+	p.wwPID.Store(wp.Workers()[0].Pid())
 
 	wfDef := aggregatedpool.NewWorkflowDefinition(codec, laDef.ExecuteLA, wp, p.log)
 
 	// get worker information
-	wi, err := WorkerInfo(codec, wp, p.rrVersion, p.wwPID)
+	wi, err := WorkerInfo(codec, wp, p.rrVersion, int(p.wwPID.Load()))
 	if err != nil {
 		return err
 	}
