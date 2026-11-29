@@ -82,12 +82,13 @@ func (p *Plugin) initExternalStorage() error {
 		err    error
 	)
 
-	if cfg.Driver == externalStorageDriverS3 {
+	switch cfg.Driver {
+	case externalStorageDriverS3:
 		driver, err = newS3StorageDriver(cfg.S3)
 		if err != nil {
 			return errors.E(op, err)
 		}
-	} else {
+	default:
 		provider, ok := p.temporal.storageDrivers[cfg.Driver]
 		if !ok {
 			return errors.E(op, errors.Errorf("external storage driver %q is not registered", cfg.Driver))

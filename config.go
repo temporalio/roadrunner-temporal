@@ -199,11 +199,8 @@ func (c *Config) InitDefault() error {
 		}
 
 		s3cfg := c.ExternalStorage.S3
-		if c.ExternalStorage.Driver != externalStorageDriverS3 {
-			if s3cfg != nil {
-				return errors.E(op, errors.Errorf("external_storage.s3 is set, but the driver is %q", c.ExternalStorage.Driver))
-			}
-		} else {
+		switch c.ExternalStorage.Driver {
+		case externalStorageDriverS3:
 			if s3cfg == nil || s3cfg.Bucket == "" {
 				return errors.E(op, errors.Str("external_storage.s3.bucket must be set for the s3 driver"))
 			}
@@ -217,6 +214,10 @@ func (c *Config) InitDefault() error {
 
 			if (s3cfg.Key == "") != (s3cfg.Secret == "") {
 				return errors.E(op, errors.Str("external_storage.s3.key and external_storage.s3.secret must be set together"))
+			}
+		default:
+			if s3cfg != nil {
+				return errors.E(op, errors.Errorf("external_storage.s3 is set, but the driver is %q", c.ExternalStorage.Driver))
 			}
 		}
 	}
