@@ -2,6 +2,8 @@ module github.com/temporalio/roadrunner-temporal/v6
 
 go 1.27
 
+toolchain go1.27.4
+
 require (
 	github.com/aws/aws-lambda-go v1.55.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.22
@@ -13,11 +15,11 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/roadrunner-server/api-go/v6 v6.1.0
 	github.com/roadrunner-server/api-plugins/v6 v6.0.0
-	github.com/roadrunner-server/endure/v2 v2.7.0
+	github.com/roadrunner-server/endure/v2 v2.7.2
 	github.com/roadrunner-server/errors v1.6.0
 	github.com/roadrunner-server/events v1.1.0
-	github.com/roadrunner-server/goridge/v4 v4.0.0
-	github.com/roadrunner-server/pool/v2 v2.0.0
+	github.com/roadrunner-server/goridge/v4 v4.0.1
+	github.com/roadrunner-server/pool/v2 v2.0.1
 	github.com/stretchr/testify v1.12.1
 	github.com/uber-go/tally/v4 v4.1.17
 	go.temporal.io/api v1.64.3
@@ -72,6 +74,7 @@ require (
 	github.com/prometheus/common v0.74.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
 	github.com/robfig/cron v1.2.0 // indirect
+	github.com/rogpeppe/go-internal v1.16.0 // indirect
 	github.com/shirou/gopsutil v3.21.11+incompatible // indirect
 	// gopsutil v4.25+ is required: it adds cgo-free darwin CPU sampling, which SysInfoProvider
 	// heartbeat metrics need in CGO_ENABLED=0 builds. Do not let this fall back to the
