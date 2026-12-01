@@ -103,7 +103,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       matrix:
-        php: [ "8.6" ]
+        php: [ "8.5" ]
         go: [ stable ]
         os: [ "ubuntu-latest" ]
     steps:
@@ -160,7 +160,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       matrix:
-        php: [ "8.6" ]
+        php: [ "8.5" ]
         go: [ stable ]
         os: [ "ubuntu-latest" ]
     steps:
@@ -231,7 +231,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       matrix:
-        php: [ "8.6" ]
+        php: [ "8.5" ]
         go: [ stable ]
         os: [ "ubuntu-latest" ]
     steps:
