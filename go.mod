@@ -18,8 +18,8 @@ require (
 	github.com/roadrunner-server/endure/v2 v2.7.2
 	github.com/roadrunner-server/errors v1.6.0
 	github.com/roadrunner-server/events v1.1.0
-	github.com/roadrunner-server/goridge/v4 v4.0.0
-	github.com/roadrunner-server/pool/v2 v2.0.0
+	github.com/roadrunner-server/goridge/v4 v4.0.1
+	github.com/roadrunner-server/pool/v2 v2.0.1
 	github.com/stretchr/testify v1.12.1
 	github.com/uber-go/tally/v4 v4.1.17
 	go.temporal.io/api v1.64.3
