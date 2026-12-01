@@ -18,3 +18,7 @@ updates:
       interval: daily
     assignees:
       - "rustatian"
+    groups:
+      codeql:
+        patterns:
+          - "github/codeql-action*"
