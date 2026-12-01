@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,19 +29,33 @@ func TestHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-type noopRelay struct{}
+type noopRelay struct {
+	onSend func()
+}
 
-func (noopRelay) Send(*frame.Frame) error    { return nil }
+func (r noopRelay) Send(*frame.Frame) error {
+	if r.onSend != nil {
+		r.onSend()
+	}
+
+	return nil
+}
 func (noopRelay) Receive(*frame.Frame) error { return io.EOF }
 func (noopRelay) Close() error               { return nil }
 
 type statusTestFactory struct {
 	state    int64
-	cleanups *[]func()
+	mu       sync.Mutex
+	cleanups []func()
 }
 
 func (f *statusTestFactory) SpawnWorkerWithContext(ctx context.Context, _ *exec.Cmd, opts ...worker.Options) (*worker.Process, error) {
-	cmdCtx, cancel := context.WithCancel(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Keep the helper process independent from the short-lived allocator context.
+	cmdCtx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestHelperProcess$") //nolint:gosec // Re-executes the test binary helper.
 	cmd.Env = append(os.Environ(), "GO_WANT_STATUS_HELPER=1")
 
@@ -57,9 +72,12 @@ func (f *statusTestFactory) SpawnWorkerWithContext(ctx context.Context, _ *exec.
 		return nil, err
 	}
 
-	w.AttachRelay(noopRelay{})
-	if err := w.Start(); err != nil {
+	closeStdin := sync.OnceFunc(func() {
 		_ = stdin.Close()
+	})
+	w.AttachRelay(noopRelay{onSend: closeStdin})
+	if err := w.Start(); err != nil {
+		closeStdin()
 		cancel()
 		return nil, err
 	}
@@ -72,21 +90,33 @@ func (f *statusTestFactory) SpawnWorkerWithContext(ctx context.Context, _ *exec.
 		w.State().Transition(fsm.StateWorking)
 	}
 
-	*f.cleanups = append(*f.cleanups, func() {
-		_ = stdin.Close()
+	f.mu.Lock()
+	f.cleanups = append(f.cleanups, func() {
+		closeStdin()
 		cancel()
 	})
+	f.mu.Unlock()
 
 	return w, nil
 }
 
 func (f *statusTestFactory) Close() error { return nil }
 
+func (f *statusTestFactory) cleanup() {
+	f.mu.Lock()
+	cleanups := f.cleanups
+	f.cleanups = nil
+	f.mu.Unlock()
+
+	for _, fn := range cleanups {
+		fn()
+	}
+}
+
 func newStatusTestPool(t *testing.T, state int64) *static_pool.Pool {
 	t.Helper()
 
-	var cleanups []func()
-	factory := &statusTestFactory{state: state, cleanups: &cleanups}
+	factory := &statusTestFactory{state: state}
 
 	sp, err := static_pool.NewPool(
 		context.Background(),
@@ -101,10 +131,8 @@ func newStatusTestPool(t *testing.T, state int64) *static_pool.Pool {
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
-		for _, fn := range cleanups {
-			fn()
-		}
 		sp.Destroy(context.Background())
+		factory.cleanup()
 	})
 
 	return sp
