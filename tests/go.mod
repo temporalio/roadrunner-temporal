@@ -2,6 +2,8 @@ module tests
 
 go 1.27
 
+toolchain go1.27.4
+
 require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.4
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.116.2
@@ -9,8 +11,8 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/nexus-rpc/sdk-go v0.8.0
 	github.com/roadrunner-server/api-go/v6 v6.1.0
-	github.com/roadrunner-server/config/v6 v6.0.0
-	github.com/roadrunner-server/endure/v2 v2.7.0
+	github.com/roadrunner-server/config/v6 v6.0.1
+	github.com/roadrunner-server/endure/v2 v2.7.2
 	github.com/roadrunner-server/goridge/v4 v4.0.0
 	github.com/roadrunner-server/informer/v6 v6.0.0
 	github.com/roadrunner-server/logger/v6 v6.0.1
@@ -20,7 +22,7 @@ require (
 	github.com/roadrunner-server/server/v6 v6.0.0
 	github.com/roadrunner-server/status/v6 v6.0.0
 	github.com/stretchr/testify v1.12.1
-	github.com/temporalio/roadrunner-temporal/v6 v6.0.0
+	github.com/temporalio/roadrunner-temporal/v6 v6.1.0
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.temporal.io/api v1.64.3
 	go.temporal.io/sdk v1.52.0
