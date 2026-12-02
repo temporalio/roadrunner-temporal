@@ -18,7 +18,9 @@ import (
 	"github.com/roadrunner-server/endure/v2/dep"
 	"github.com/roadrunner-server/errors"
 	"github.com/roadrunner-server/events"
+	"github.com/roadrunner-server/pool/v2/pool/static_pool"
 	"github.com/roadrunner-server/pool/v2/state/process"
+	poolworker "github.com/roadrunner-server/pool/v2/worker"
 	"github.com/temporalio/roadrunner-temporal/v6/aggregatedpool"
 	"github.com/temporalio/roadrunner-temporal/v6/api"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
@@ -26,8 +28,6 @@ import (
 	tclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
-
-	"github.com/roadrunner-server/pool/v2/pool/static_pool"
 )
 
 const (
@@ -350,7 +350,19 @@ func (p *Plugin) Workers() []*process.State {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	workers := slices.Concat(p.wfP.Workers(), p.actP.Workers())
+	if p.wfP == nil && p.actP == nil {
+		return nil
+	}
+
+	var wfWorkers, actWorkers []*poolworker.Process
+	if p.wfP != nil {
+		wfWorkers = p.wfP.Workers()
+	}
+	if p.actP != nil {
+		actWorkers = p.actP.Workers()
+	}
+
+	workers := slices.Concat(wfWorkers, actWorkers)
 	states := make([]*process.State, 0, len(workers))
 
 	for _, w := range workers {
@@ -372,6 +384,10 @@ func (p *Plugin) Reset() error {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if p.wfP == nil || p.actP == nil {
+		return errors.E(op, errors.Str("worker pool is not initialized"))
+	}
 
 	p.log.Info("reset signal received, resetting activity and workflow worker pools")
 
