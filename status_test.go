@@ -234,3 +234,94 @@ func TestPluginStatusAndReady(t *testing.T) {
 		})
 	}
 }
+
+func TestPluginWorkers(t *testing.T) {
+	tests := []struct {
+		name    string
+		plugin  func(t *testing.T) *Plugin
+		wantLen int
+	}{
+		{
+			name:    "nil pools",
+			plugin:  func(*testing.T) *Plugin { return &Plugin{log: slog.New(slog.DiscardHandler)} },
+			wantLen: 0,
+		},
+		{
+			name: "only workflow pool initialized",
+			plugin: func(t *testing.T) *Plugin {
+				return &Plugin{
+					wfP: newStatusTestPool(t, fsm.StateReady),
+					log: slog.New(slog.DiscardHandler),
+				}
+			},
+			wantLen: 1,
+		},
+		{
+			name: "only activity pool initialized",
+			plugin: func(t *testing.T) *Plugin {
+				return &Plugin{
+					actP: newStatusTestPool(t, fsm.StateReady),
+					log:  slog.New(slog.DiscardHandler),
+				}
+			},
+			wantLen: 1,
+		},
+		{
+			name: "both pools initialized",
+			plugin: func(t *testing.T) *Plugin {
+				return &Plugin{
+					wfP:  newStatusTestPool(t, fsm.StateReady),
+					actP: newStatusTestPool(t, fsm.StateWorking),
+					log:  slog.New(slog.DiscardHandler),
+				}
+			},
+			wantLen: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.plugin(t)
+			workers := p.Workers()
+			if tt.wantLen == 0 {
+				require.Empty(t, workers)
+				return
+			}
+
+			require.Len(t, workers, tt.wantLen)
+		})
+	}
+}
+
+func TestPluginNilPoolControls(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(t *testing.T) error
+	}{
+		{
+			name: "AddWorker with nil activity pool",
+			call: func(*testing.T) error {
+				return (&Plugin{}).AddWorker()
+			},
+		},
+		{
+			name: "RemoveWorker with nil activity pool",
+			call: func(t *testing.T) error {
+				return (&Plugin{}).RemoveWorker(t.Context())
+			},
+		},
+		{
+			name: "Reset with nil pools",
+			call: func(*testing.T) error {
+				return (&Plugin{log: slog.New(slog.DiscardHandler)}).Reset()
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.call(t)
+			require.ErrorContains(t, err, "worker pool is not initialized")
+		})
+	}
+}
