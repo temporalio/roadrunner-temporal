@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.2.1 (2026-12-03)
+
+### 🎯 Core
+
+- 🐛 **Nil worker pool guards**: Guard against uninitialized (`nil`) workflow and activity pools in `Workers()`, `Reset()`, `AddWorker()`, and `RemoveWorker()`. This prevents a nil-pointer panic when `rr workers` or informer RPC calls run before pools initialize or after `Serve()` fails during startup. See [PR #898](https://github.com/temporalio/roadrunner-temporal/pull/898) and [Issue #897](https://github.com/temporalio/roadrunner-temporal/issues/897).
+
 ## 6.2.0 (2026-12-01)
 
 ### 🎯 Core
