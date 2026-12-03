@@ -24,7 +24,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/temporalio/roadrunner-temporal/v6 v6.1.0
 	go.opentelemetry.io/otel/sdk v1.47.0
-	go.temporal.io/api v1.64.3
+	go.temporal.io/api v1.64.4
 	go.temporal.io/sdk v1.52.0
 	go.temporal.io/sdk/contrib/aws/s3driver v0.4.0
 	go.temporal.io/sdk/contrib/aws/s3driver/awssdkv2 v0.3.0

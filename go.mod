@@ -22,7 +22,7 @@ require (
 	github.com/roadrunner-server/pool/v2 v2.0.1
 	github.com/stretchr/testify v1.12.1
 	github.com/uber-go/tally/v4 v4.1.17
-	go.temporal.io/api v1.64.3
+	go.temporal.io/api v1.64.4
 	go.temporal.io/sdk v1.52.0
 	go.temporal.io/sdk/contrib/aws/s3driver v0.4.0
 	go.temporal.io/sdk/contrib/aws/s3driver/awssdkv2 v0.3.0
