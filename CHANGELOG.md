@@ -1,11 +1,10 @@
 # Changelog
 
-## [6.2.1](https://github.com/temporalio/roadrunner-temporal/compare/v6.2.0...v6.2.1) (2026-12-03)
+## 6.2.1 (2026-12-03)
 
+### 🎯 Core
 
-### Bug Fixes
-
-* **workers:** guard against nil pools in Workers, Reset, and worker scaling ([#898](https://github.com/temporalio/roadrunner-temporal/issues/898)) ([06782f5](https://github.com/temporalio/roadrunner-temporal/commit/06782f57490d52d77fa86a1c78d06b45ed4277a9))
+- 🐛 **Nil worker pool guards**: Guard against uninitialized (`nil`) workflow and activity pools in `Workers()`, `Reset()`, `AddWorker()`, and `RemoveWorker()`. This prevents a nil-pointer panic when `rr workers` or informer RPC calls run before pools initialize or after `Serve()` fails during startup. See [PR #898](https://github.com/temporalio/roadrunner-temporal/pull/898) and [Issue #897](https://github.com/temporalio/roadrunner-temporal/issues/897).
 
 ## 6.2.0 (2026-12-01)
 
