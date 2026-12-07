@@ -266,8 +266,8 @@ github.com/roadrunner-server/errors v1.6.0 h1:0GJfuvv/gYnUckPyNHwDMsu+mGJKnI2yGa
 github.com/roadrunner-server/errors v1.6.0/go.mod h1:1CrgdvGsD/Av1URt0xu1lbJ2J/CAngU+X0+JoK1O7l8=
 github.com/roadrunner-server/events v1.1.0 h1:kt0thyfOsSFHd5mS4tXYTOftrhDdYTN6elxXRE1T5nQ=
 github.com/roadrunner-server/events v1.1.0/go.mod h1:gOdMYUPB0rozjaTeppbwnTw5XOQWAiMHsvRTj7CIGzI=
-github.com/roadrunner-server/goridge/v4 v4.0.1 h1:AtUWn3Qo9HPgMz7ZXqRaimr+n/Lr82zp2yEX7bbiiGU=
-github.com/roadrunner-server/goridge/v4 v4.0.1/go.mod h1:3SZ4+hORu31t5jmFnSMeRlWsyDA1EJwLBgdJ9+dPYRs=
+github.com/roadrunner-server/goridge/v4 v4.0.2 h1:oglD9obOixdW0uAXxjt7PZIpcz2JEFwNlD9CUyhyW8o=
+github.com/roadrunner-server/goridge/v4 v4.0.2/go.mod h1:3SZ4+hORu31t5jmFnSMeRlWsyDA1EJwLBgdJ9+dPYRs=
 github.com/roadrunner-server/informer/v6 v6.0.0 h1:h4J1fvbUYJJQ9pxIFw2BCAjFCGOr85N/SPoeOwabxVA=
 github.com/roadrunner-server/informer/v6 v6.0.0/go.mod h1:289u6hnZCwzHSR+V1OIYkPScC0Zbb2lKKoNDgpSfZqg=
 github.com/roadrunner-server/logger/v6 v6.0.1 h1:7X5iBGQyDigxSiu/yYRlhBdOmDXk0riWW1hRdaPFo/s=
