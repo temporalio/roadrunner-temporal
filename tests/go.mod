@@ -23,7 +23,7 @@ require (
 	github.com/roadrunner-server/status/v6 v6.0.1
 	github.com/stretchr/testify v1.12.1
 	github.com/temporalio/roadrunner-temporal/v6 v6.1.0
-	go.opentelemetry.io/otel/sdk v1.47.0
+	go.opentelemetry.io/otel/sdk v1.48.0
 	go.temporal.io/api v1.64.4
 	go.temporal.io/sdk v1.52.0
 	go.temporal.io/sdk/contrib/aws/s3driver v0.4.0
@@ -107,10 +107,10 @@ require (
 	github.com/uber-go/tally/v4 v4.1.17 // indirect
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
-	go.opentelemetry.io/otel v1.47.0 // indirect
-	go.opentelemetry.io/otel/log v1.47.0 // indirect
-	go.opentelemetry.io/otel/metric v1.47.0 // indirect
-	go.opentelemetry.io/otel/trace v1.47.0 // indirect
+	go.opentelemetry.io/otel v1.48.0 // indirect
+	go.opentelemetry.io/otel/log v1.48.0 // indirect
+	go.opentelemetry.io/otel/metric v1.48.0 // indirect
+	go.opentelemetry.io/otel/trace v1.48.0 // indirect
 	go.temporal.io/sdk/contrib/sysinfo v0.1.1 // indirect
 	go.temporal.io/sdk/contrib/tally v0.2.0 // indirect
 	go.temporal.io/server v1.32.2 // indirect
