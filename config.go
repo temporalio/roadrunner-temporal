@@ -1,6 +1,7 @@
 package rrtemporal
 
 import (
+	"cmp"
 	"crypto/tls"
 	"net/url"
 	"os"
@@ -49,6 +50,20 @@ const (
 	RequireAndVerifyClientCert ClientAuthType = "require_and_verify_client_cert"
 )
 
+// StatsdTagFormat selects the wire format used to encode StatsD metric tags.
+type StatsdTagFormat string
+
+const (
+	// StatsdTagFormatDefault preserves legacy behavior by embedding tags in the metric name.
+	StatsdTagFormatDefault StatsdTagFormat = ""
+	// StatsdTagFormatDatadog encodes tags using DogStatsD suffix syntax (|#key:value).
+	StatsdTagFormatDatadog StatsdTagFormat = "datadog"
+	// StatsdTagFormatInfluxDB encodes tags using InfluxDB infix syntax (,key=value).
+	StatsdTagFormatInfluxDB StatsdTagFormat = "influxdb"
+	// StatsdTagFormatGraphite encodes tags using Graphite 1.1+ infix syntax (;key=value).
+	StatsdTagFormatGraphite StatsdTagFormat = "graphite"
+)
+
 // ref:https://github.dev/temporalio/temporal/common/metrics/config.go:79
 type Statsd struct {
 	// The host and port of the statsd server
@@ -69,6 +84,8 @@ type Statsd struct {
 	// TagSeparator allows tags to be appended with a separator. If not specified tag keys and values
 	// are embedded to the stat name directly.
 	TagSeparator string `mapstructure:"tag_separator"`
+	// TagFormat selects the tag wire format: datadog, influxdb, or graphite.
+	TagFormat StatsdTagFormat `mapstructure:"tag_format"`
 }
 
 type Prometheus struct {
@@ -170,13 +187,21 @@ func (c *Config) InitDefault() error {
 			}
 
 		case driverStatsd:
-			if c.Metrics.Statsd != nil {
-				if c.Metrics.Statsd.HostPort == "" {
-					c.Metrics.Statsd.HostPort = "127.0.0.1:8125"
-				}
-				if c.Metrics.Statsd.FlushBytes == 0 {
-					c.Metrics.Statsd.FlushBytes = 1432
-				}
+			if c.Metrics.Statsd == nil {
+				c.Metrics.Statsd = &Statsd{}
+			}
+			c.Metrics.Statsd.HostPort = cmp.Or(c.Metrics.Statsd.HostPort, "127.0.0.1:8125")
+			c.Metrics.Statsd.FlushBytes = cmp.Or(c.Metrics.Statsd.FlushBytes, 1432)
+			switch c.Metrics.Statsd.TagFormat {
+			case StatsdTagFormatDefault, StatsdTagFormatDatadog, StatsdTagFormatInfluxDB, StatsdTagFormatGraphite:
+			default:
+				return errors.E(op, errors.Errorf(
+					"unsupported temporal.metrics.statsd.tag_format %q: expected datadog, influxdb, or graphite",
+					c.Metrics.Statsd.TagFormat,
+				))
+			}
+			if c.Metrics.Statsd.TagFormat != StatsdTagFormatDefault && c.Metrics.Statsd.TagSeparator != "" {
+				return errors.E(op, errors.Str("temporal.metrics.statsd.tag_format and temporal.metrics.statsd.tag_separator cannot be set together"))
 			}
 		}
 	}

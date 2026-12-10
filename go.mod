@@ -27,8 +27,6 @@ require (
 	go.temporal.io/sdk/contrib/aws/s3driver v0.4.0
 	go.temporal.io/sdk/contrib/aws/s3driver/awssdkv2 v0.3.0
 	go.temporal.io/sdk/contrib/sysinfo v0.1.1
-	go.temporal.io/sdk/contrib/tally v0.2.0
-	go.temporal.io/server v1.32.2
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )

@@ -10,11 +10,12 @@ temporal:
   address: "127.0.0.1:7233"
   metrics:
     driver: statsd
-    host_port: "127.0.0.1:8125"
-    prefix: "samples"
-    flush_interval: 1s
-    tags:
-      - foo: bar
+    statsd:
+      host_port: "127.0.0.1:8125"
+      prefix: "samples"
+      flush_interval: 1s
+      tags:
+        foo: bar
 
   activities:
     num_workers: 4
