@@ -194,6 +194,17 @@ func TestPluginStatusAndReady(t *testing.T) {
 				}
 			},
 			statusCode: http.StatusOK,
+			readyCode:  http.StatusServiceUnavailable,
+		},
+		{
+			name: "ready workflow worker with activity workers disabled",
+			plugin: func(t *testing.T) *Plugin {
+				return &Plugin{
+					config: &Config{DisableActivityWorkers: true},
+					wfP:    newStatusTestPool(t, fsm.StateReady),
+				}
+			},
+			statusCode: http.StatusOK,
 			readyCode:  http.StatusOK,
 		},
 		{
@@ -205,7 +216,7 @@ func TestPluginStatusAndReady(t *testing.T) {
 				}
 			},
 			statusCode: http.StatusOK,
-			readyCode:  http.StatusOK,
+			readyCode:  http.StatusServiceUnavailable,
 		},
 		{
 			name: "inactive workflow worker with activity workers disabled and nil activity pool",
