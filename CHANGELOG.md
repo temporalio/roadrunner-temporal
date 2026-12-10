@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.2.2](https://github.com/temporalio/roadrunner-temporal/compare/v6.2.1...v6.2.2) (2026-12-10)
+
+
+### Reverts
+
+* **status:** require ready worker in Ready check and update goridge ([#904](https://github.com/temporalio/roadrunner-temporal/issues/904)) ([33c824c](https://github.com/temporalio/roadrunner-temporal/commit/33c824c717af0268941f6df7a548cc314856944e))
+
 ## 6.2.1 (2026-12-03)
 
 ### 🎯 Core
