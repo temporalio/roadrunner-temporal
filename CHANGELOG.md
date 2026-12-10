@@ -1,11 +1,13 @@
 # Changelog
 
-## [6.2.2](https://github.com/temporalio/roadrunner-temporal/compare/v6.2.1...v6.2.2) (2026-12-10)
+## 6.3.0 (2026-12-10)
 
+### 🎯 Core
 
-### Reverts
-
-* **status:** require ready worker in Ready check and update goridge ([#904](https://github.com/temporalio/roadrunner-temporal/issues/904)) ([33c824c](https://github.com/temporalio/roadrunner-temporal/commit/33c824c717af0268941f6df7a548cc314856944e))
+- ✨ **Tagged StatsD metrics**: Add `temporal.metrics.statsd.tag_format` (`datadog`, `influxdb`, and `graphite`) for Temporal SDK StatsD metrics using `cactus/go-statsd-client/v5` native tag formatting, and flush and close the StatsD client during `Plugin.Stop()`. See [PR #906](https://github.com/temporalio/roadrunner-temporal/pull/906) and [roadrunner#1288](https://github.com/roadrunner-server/roadrunner/issues/1288).
+- 🐛 **Single StatsD prefix**: Remove duplicate `Prefix` configuration on the StatsD client so `temporal.metrics.statsd.prefix` prepends `prefix.` once instead of `prefix.prefix.`. This changes emitted StatsD metric names when `prefix` is configured. See [PR #906](https://github.com/temporalio/roadrunner-temporal/pull/906) and [roadrunner#1288](https://github.com/roadrunner-server/roadrunner/issues/1288).
+- 🐛 **Worker readiness**: Restore idle-worker (`fsm.StateReady`) behavior for `Ready()` checks while keeping nil-pool guards. See [PR #904](https://github.com/temporalio/roadrunner-temporal/pull/904).
+- 📦 **Dependencies**: Remove `go.temporal.io/server` and `go.temporal.io/sdk/contrib/tally`, and update `goridge/v4` to `v4.0.2`, `go.temporal.io/api` to `v1.64.4`, and `aws-sdk-go-v2/service/s3` to `v1.117.1`. See [PR #899](https://github.com/temporalio/roadrunner-temporal/pull/899), [PR #900](https://github.com/temporalio/roadrunner-temporal/pull/900), [PR #901](https://github.com/temporalio/roadrunner-temporal/pull/901), [PR #902](https://github.com/temporalio/roadrunner-temporal/pull/902), [PR #904](https://github.com/temporalio/roadrunner-temporal/pull/904), and [PR #906](https://github.com/temporalio/roadrunner-temporal/pull/906).
 
 ## 6.2.1 (2026-12-03)
 
