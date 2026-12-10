@@ -15,8 +15,6 @@ import (
 	"github.com/uber-go/tally/v4"
 	"github.com/uber-go/tally/v4/prometheus"
 	tclient "go.temporal.io/sdk/client"
-	ttally "go.temporal.io/sdk/contrib/tally" // temporal tally hanlders
-	statsdreporter "go.temporal.io/server/common/metrics/tally/statsd"
 )
 
 const (
@@ -67,27 +65,39 @@ func newPrometheusScope(c prometheus.Configuration, prefix string, log *slog.Log
 	return scope, closer, nil
 }
 
-// ref: https://github.dev/temporalio/temporal/common/metrics/config.go:391
-func newStatsdScope(statsdConfig *Statsd) (tally.Scope, io.Closer, error) {
-	st, err := statsd.NewClientWithConfig(&statsd.ClientConfig{
-		Address:       statsdConfig.HostPort,
-		Prefix:        statsdConfig.Prefix,
-		UseBuffered:   true,
-		FlushInterval: statsdConfig.FlushInterval,
-		FlushBytes:    statsdConfig.FlushBytes,
-	})
+func cactusTagFormat(format StatsdTagFormat) (statsd.TagFormat, error) {
+	switch format {
+	case StatsdTagFormatDefault:
+		return 0, nil
+	case StatsdTagFormatDatadog:
+		return statsd.SuffixOctothorpe, nil
+	case StatsdTagFormatInfluxDB:
+		return statsd.InfixComma, nil
+	case StatsdTagFormatGraphite:
+		return statsd.InfixSemicolon, nil
+	default:
+		return 0, errors.Errorf("unsupported statsd tag format: %q", format)
+	}
+}
 
+func newStatsdScope(statsdConfig *Statsd, log *slog.Logger) (tally.Scope, io.Closer, error) {
+	tagFormat, err := cactusTagFormat(statsdConfig.TagFormat)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// NOTE: according to (https://github.com/uber-go/tally) Tally's statsd implementation doesn't support tagging.
-	// Therefore, we implement Tally interface to have a statsd reporter that can support tagging
-	opts := statsdreporter.Options{
-		TagSeparator: statsdConfig.TagSeparator,
+	st, err := statsd.NewClientWithConfig(&statsd.ClientConfig{
+		Address:       statsdConfig.HostPort,
+		UseBuffered:   true,
+		FlushInterval: statsdConfig.FlushInterval,
+		FlushBytes:    statsdConfig.FlushBytes,
+		TagFormat:     tagFormat,
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 
-	reporter := statsdreporter.NewReporter(st, opts)
+	reporter := newStatsdReporter(st, statsdConfig.TagFormat, statsdConfig.TagSeparator, log)
 	scopeOpts := tally.ScopeOptions{
 		Tags:     statsdConfig.Tags,
 		Prefix:   statsdConfig.Prefix,
@@ -97,6 +107,26 @@ func newStatsdScope(statsdConfig *Statsd) (tally.Scope, io.Closer, error) {
 	scope, closer := tally.NewRootScope(scopeOpts, time.Second)
 
 	return scope, closer, nil
+}
+
+type tallyMetricsHandler struct {
+	scope tally.Scope
+}
+
+func (m tallyMetricsHandler) WithTags(tags map[string]string) tclient.MetricsHandler {
+	return tallyMetricsHandler{scope: m.scope.Tagged(tags)}
+}
+
+func (m tallyMetricsHandler) Counter(name string) tclient.MetricsCounter {
+	return m.scope.Counter(name)
+}
+
+func (m tallyMetricsHandler) Gauge(name string) tclient.MetricsGauge {
+	return m.scope.Gauge(name)
+}
+
+func (m tallyMetricsHandler) Timer(name string) tclient.MetricsTimer {
+	return m.scope.Timer(name)
 }
 
 // init RR metrics
@@ -111,13 +141,13 @@ func initMetrics(cfg *Config, log *slog.Logger) (tclient.MetricsHandler, io.Clos
 			return nil, nil, err
 		}
 
-		return ttally.NewMetricsHandler(ms), cl, nil
+		return tallyMetricsHandler{scope: ms}, cl, nil
 	case driverStatsd:
-		ms, cl, err := newStatsdScope(cfg.Metrics.Statsd)
+		ms, cl, err := newStatsdScope(cfg.Metrics.Statsd, log)
 		if err != nil {
 			return nil, nil, err
 		}
-		return ttally.NewMetricsHandler(ms), cl, nil
+		return tallyMetricsHandler{scope: ms}, cl, nil
 	default:
 		return nil, nil, errors.Errorf("unknown driver provided: %s", cfg.Metrics.Driver)
 	}
