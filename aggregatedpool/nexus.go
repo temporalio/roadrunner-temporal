@@ -16,6 +16,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/temporalnexus"
 )
 
 // nexusOperationErrorType is the ApplicationFailure type for failed Nexus operations.
@@ -62,6 +63,7 @@ func (op *nexusOperation) Start(ctx context.Context, input converter.RawValue, o
 			Operation:       op.name,
 			Namespace:       h.namespace,
 			TaskQueue:       op.taskQueue,
+			Endpoint:        nexusEndpoint(ctx),
 			RequestID:       options.RequestID,
 			Callback:        options.CallbackURL,
 			CallbackHeaders: options.CallbackHeader,
@@ -93,6 +95,7 @@ func (op *nexusOperation) Cancel(ctx context.Context, token string, options nexu
 			Operation:      op.name,
 			Namespace:      h.namespace,
 			TaskQueue:      op.taskQueue,
+			Endpoint:       nexusEndpoint(ctx),
 			OperationToken: token,
 			Headers:        options.Header,
 		},
@@ -108,6 +111,14 @@ func (op *nexusOperation) Cancel(ctx context.Context, token string, options nexu
 	}
 
 	return nil
+}
+
+func nexusEndpoint(ctx context.Context) string {
+	if !temporalnexus.IsNexusOperation(ctx) {
+		return ""
+	}
+
+	return temporalnexus.GetOperationInfo(ctx).Endpoint
 }
 
 // CreateNexusService creates a nexus.Service that forwards each operation to PHP.

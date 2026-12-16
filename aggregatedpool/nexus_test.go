@@ -3,6 +3,7 @@ package aggregatedpool
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	bindings "go.temporal.io/sdk/internalbindings"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 	pb "google.golang.org/protobuf/proto"
 
@@ -423,6 +425,37 @@ func TestNexusStartOperation_ContextCancelDoesNotSendMethodCancel(t *testing.T) 
 
 	_, initErr := internal.InitCommand("CancelNexusOperationMethod")
 	require.Error(t, initErr)
+}
+
+func TestNexusStartOperation_SendsEndpoint(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	pool := &cancelRecordingPool{
+		firstStarted: make(chan struct{}),
+		secondCall:   make(chan struct{}, 1),
+	}
+	h := NewNexusHandler(rrproto.NewCodec(log, converter.GetDefaultDataConverter()), pool, log, "default")
+	svc, err := h.CreateNexusService("nexus-tq", "GreetingService", []string{"greet"})
+	require.NoError(t, err)
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterNexusService(svc)
+	env.ExecuteWorkflow(func(ctx workflow.Context) error {
+		return workflow.NewNexusClient("greeting-endpoint", "GreetingService").
+			ExecuteOperation(ctx, "greet", "world", workflow.NexusOperationOptions{ScheduleToCloseTimeout: time.Second}).
+			Get(ctx, nil)
+	})
+	require.Error(t, env.GetWorkflowError())
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	require.NotEmpty(t, pool.calls)
+
+	var frame protocolV1.Frame
+	require.NoError(t, pb.Unmarshal(pool.calls[0], &frame))
+	var command internal.InvokeNexusOperation
+	require.NoError(t, json.Unmarshal(frame.Messages[0].GetOptions(), &command))
+	assert.Equal(t, "greeting-endpoint", command.Endpoint)
 }
 
 type stubWorkerPool struct {

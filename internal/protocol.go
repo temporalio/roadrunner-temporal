@@ -367,6 +367,7 @@ type InvokeNexusOperation struct {
 	Operation       string            `json:"operation"`
 	Namespace       string            `json:"namespace,omitempty"`
 	TaskQueue       string            `json:"taskQueue,omitempty"`
+	Endpoint        string            `json:"endpoint,omitempty"`
 	RequestID       string            `json:"requestId"`
 	Callback        string            `json:"callback,omitempty"`
 	CallbackHeaders map[string]string `json:"callbackHeaders,omitempty"`
@@ -380,6 +381,7 @@ type CancelNexusOperation struct {
 	Operation      string `json:"operation"`
 	Namespace      string `json:"namespace,omitempty"`
 	TaskQueue      string `json:"taskQueue,omitempty"`
+	Endpoint       string `json:"endpoint,omitempty"`
 	OperationToken string `json:"operationToken"`
 	// Headers holds the HTTP headers from the caller cancel request.
 	Headers map[string]string `json:"headers,omitempty"`
