@@ -3,6 +3,7 @@ package internal
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
@@ -20,6 +21,7 @@ type stubWorkflowEnvironment struct {
 	failureConverter converter.FailureConverter
 }
 
+func (e *stubWorkflowEnvironment) Now() time.Time               { return time.Time{} }
 func (e *stubWorkflowEnvironment) WorkflowInfo() *workflow.Info { return e.info }
 func (e *stubWorkflowEnvironment) GetDataConverter() converter.DataConverter {
 	return e.dataConverter
