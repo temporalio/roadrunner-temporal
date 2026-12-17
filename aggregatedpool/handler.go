@@ -156,12 +156,7 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 	case *internal.ExecuteLocalActivity:
 		wp.log.Debug("local activity request", "ID", msg.ID)
 		params := command.LocalActivityParams(wp.env, wp.la, msg.Payloads, msg.Header)
-		activityID := wp.env.ExecuteLocalActivity(params, wp.createLocalActivityCallback(msg.ID))
-		wp.canceller.Register(msg.ID, func() error {
-			wp.log.Debug("registering local activity canceller", "activityID", activityID.String())
-			wp.env.RequestCancelLocalActivity(activityID)
-			return nil
-		})
+		wp.executeLocalActivity(msg.ID, params)
 
 	case *internal.ExecuteChildWorkflow:
 		wp.log.Debug("execute child workflow request", "ID", msg.ID)
@@ -588,12 +583,44 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 	return nil
 }
 
-func (wp *Workflow) createLocalActivityCallback(id uint64) bindings.LocalActivityResultHandler {
+func (wp *Workflow) executeLocalActivity(id uint64, params bindings.ExecuteLocalActivityParams) {
+	activityID := wp.env.ExecuteLocalActivity(params, wp.createLocalActivityCallback(id, params))
+	wp.canceller.Register(id, func() error {
+		wp.log.Debug("registering local activity canceller", "activityID", activityID.String())
+		wp.env.RequestCancelLocalActivity(activityID)
+		return nil
+	})
+}
+
+func (wp *Workflow) retryLocalActivity(id uint64, params bindings.ExecuteLocalActivityParams, backoff time.Duration) {
+	timerID := wp.env.NewTimer(backoff, workflow.TimerOptions{Summary: "LocalActivity Backoff"}, nil, func(_ *commonpb.Payloads, err error) {
+		if err != nil {
+			wp.createCallback(id, "LocalActivity Backoff")(nil, err)
+			return
+		}
+		wp.callbacks = append(wp.callbacks, func() {
+			wp.executeLocalActivity(id, params)
+		})
+	})
+	wp.canceller.Register(id, func() error {
+		if timerID != nil {
+			wp.env.RequestCancelTimer(*timerID)
+		}
+		return nil
+	})
+}
+
+func (wp *Workflow) createLocalActivityCallback(id uint64, params bindings.ExecuteLocalActivityParams) bindings.LocalActivityResultHandler {
 	callback := func(lar *bindings.LocalActivityResultWrapper) {
 		wp.log.Debug("executing local activity callback", "ID", id)
 		wp.canceller.Discard(id)
 
 		if lar.Err != nil {
+			if lar.Backoff > 0 && !temporal.IsCanceledError(lar.Err) {
+				params.Attempt = lar.Attempt + 1
+				wp.retryLocalActivity(id, params, lar.Backoff)
+				return
+			}
 			wp.log.Debug("error", "error", lar.Err, "attempt", lar.Attempt, "backoff", lar.Backoff)
 			wp.mq.PushError(id, temporal.GetDefaultFailureConverter().ErrorToFailure(lar.Err), wp.getWorkflowWorkerPid())
 			return

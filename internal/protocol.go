@@ -515,7 +515,7 @@ func (cmd ExecuteLocalActivity) LocalActivityParams(env bindings.WorkflowEnviron
 		WorkflowInfo:                env.WorkflowInfo(),
 		DataConverter:               env.GetDataConverter(),
 		FailureConverter:            env.GetFailureConverter(),
-		ScheduledTime:               time.Now(),
+		ScheduledTime:               env.Now(),
 		Header:                      header,
 	}
 
