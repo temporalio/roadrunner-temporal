@@ -508,6 +508,7 @@ func (cmd ExecuteLocalActivity) LocalActivityParams(env bindings.WorkflowEnviron
 
 	params := bindings.ExecuteLocalActivityParams{
 		ExecuteLocalActivityOptions: truTemOptions,
+		Attempt:                     1,
 		ActivityFn:                  fn,
 		ActivityType:                cmd.Name,
 		InputArgs:                   []any{header, payloads},
