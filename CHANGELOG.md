@@ -1,5 +1,20 @@
 # Changelog
 
+## [6.3.1](https://github.com/temporalio/roadrunner-temporal/compare/v6.3.0...v6.3.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* retry a local activity after a long backoff ([3161e58](https://github.com/temporalio/roadrunner-temporal/commit/3161e581b4065489a1a80a5773ac2ae977cb3253))
+* retry a local activity after a long backoff ([3161e58](https://github.com/temporalio/roadrunner-temporal/commit/3161e581b4065489a1a80a5773ac2ae977cb3253))
+* retry a local activity after a long backoff ([0c4335f](https://github.com/temporalio/roadrunner-temporal/commit/0c4335fc9d3ca3a3ac4fc933d35b019d422bb71c))
+* send the heartbeat error to PHP ([b4b464e](https://github.com/temporalio/roadrunner-temporal/commit/b4b464e91a319047feae0c2f0433f1f4e417e906))
+* send the heartbeat error to PHP ([b4b464e](https://github.com/temporalio/roadrunner-temporal/commit/b4b464e91a319047feae0c2f0433f1f4e417e906))
+* send the heartbeat error to PHP ([8a4f660](https://github.com/temporalio/roadrunner-temporal/commit/8a4f660a84d1a7f1ed6f9a13882518d5a41d2f44))
+* start local activities at attempt 1 ([ee9db2b](https://github.com/temporalio/roadrunner-temporal/commit/ee9db2b7756f687384be3c931a0fc594e556fdce))
+* start local activities at attempt 1 ([ee9db2b](https://github.com/temporalio/roadrunner-temporal/commit/ee9db2b7756f687384be3c931a0fc594e556fdce))
+* start local activities at attempt 1 ([5a799c9](https://github.com/temporalio/roadrunner-temporal/commit/5a799c95cd08dfba40b7343d5c96a040b4b80952))
+
 ## 6.3.0 (2026-12-10)
 
 ### 🎯 Core
