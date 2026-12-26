@@ -11,10 +11,14 @@ import (
 	commonV1 "github.com/roadrunner-server/api-go/v6/common/v1"
 	protoApi "github.com/roadrunner-server/api-go/v6/temporal/v1"
 	"github.com/roadrunner-server/errors"
+	"github.com/temporalio/roadrunner-temporal/v6/aggregatedpool"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/activity"
+	tclient "go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	sdkinterceptor "go.temporal.io/sdk/interceptor"
 	sdklog "go.temporal.io/sdk/log"
 	sdktemporal "go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
@@ -25,6 +29,7 @@ import (
 )
 
 /*
+net/rpc method requirements:
 - the method's type is exported.
 - the method is exported.
 - the method has two arguments, both exported (or builtin) types.
@@ -35,14 +40,14 @@ type rpc struct {
 	plugin *Plugin
 }
 
-// RecordHeartbeatRequest sent by activity to record current state.
+// RecordHeartbeatRequest is sent by an activity to record progress.
 type RecordHeartbeatRequest struct {
 	TaskToken []byte `json:"taskToken"`
 	Details   []byte `json:"details"`
 }
 
-// RecordHeartbeatResponse sent back to the worker to indicate that the activity was canceled, paused or reset.
-// Error is the reason when Canceled is true without a cancel request of the server.
+// RecordHeartbeatResponse reports whether the activity was canceled, paused, or reset.
+// Error carries the cause when Canceled is true without a server cancel request.
 type RecordHeartbeatResponse struct {
 	Canceled bool   `json:"canceled"`
 	Paused   bool   `json:"paused"`
@@ -50,13 +55,7 @@ type RecordHeartbeatResponse struct {
 	Error    string `json:"error"`
 }
 
-// RecordActivityHeartbeat records heartbeat for an activity.
-// taskToken - is the value of the binary "TaskToken" field of the "ActivityInfo" struct retrieved inside the activity.
-// details - is the progress you want to record along with heart beat for this activity.
-// The errors it can return:
-// - EntityNotExistsError
-// - InternalServiceError
-// - CanceledError
+// RecordActivityHeartbeat records a heartbeat for a running activity.
 func (r *rpc) RecordActivityHeartbeat(in RecordHeartbeatRequest, out *RecordHeartbeatResponse) error {
 	details := &commonpb.Payloads{}
 
@@ -71,7 +70,6 @@ func (r *rpc) RecordActivityHeartbeat(in RecordHeartbeatRequest, out *RecordHear
 		return errors.Str("no activity definition registered")
 	}
 
-	// find running activity
 	ctx, err := actDef.GetActivityContext(in.TaskToken)
 	if err != nil {
 		return err
@@ -102,9 +100,13 @@ func heartbeatResponse(ctx context.Context) RecordHeartbeatResponse {
 func (r *rpc) GetActivityNames(_ bool, out *[]string) error {
 	r.plugin.mu.RLock()
 	defer r.plugin.mu.RUnlock()
-	for k := range r.plugin.temporal.activities {
-		*out = append(*out, k)
+
+	if r.plugin.temporal == nil {
+		return nil
 	}
+
+	*out = slices.AppendSeq(*out, maps.Keys(r.plugin.temporal.activities))
+
 	return nil
 }
 
@@ -112,9 +114,11 @@ func (r *rpc) GetWorkflowNames(_ bool, out *[]string) error {
 	r.plugin.mu.RLock()
 	defer r.plugin.mu.RUnlock()
 
-	for k := range r.plugin.temporal.workflows {
-		*out = append(*out, k)
+	if r.plugin.temporal == nil {
+		return nil
 	}
+
+	*out = slices.AppendSeq(*out, maps.Keys(r.plugin.temporal.workflows))
 
 	return nil
 }
@@ -123,53 +127,49 @@ func (r *rpc) GetNexusServiceNames(_ bool, out *[]string) error {
 	r.plugin.mu.RLock()
 	defer r.plugin.mu.RUnlock()
 
+	if r.plugin.temporal == nil {
+		return nil
+	}
+
 	*out = slices.AppendSeq(*out, maps.Keys(r.plugin.temporal.nexusServices))
 
 	return nil
 }
 
 func (r *rpc) ReplayWorkflow(in *protoApi.ReplayRequest, out *protoApi.ReplayResponse) error {
-	r.plugin.log.Debug("replay workflow request",
-		"run_id", in.GetWorkflowExecution().GetRunId(),
-		"workflow_id", in.GetWorkflowExecution().GetWorkflowId(),
-		"workflow_name", in.GetWorkflowType().GetName())
+	wfID := in.GetWorkflowExecution().GetWorkflowId()
+	runID := in.GetWorkflowExecution().GetRunId()
+	wfName := in.GetWorkflowType().GetName()
 
-	if in.GetWorkflowExecution().GetRunId() == "" || in.GetWorkflowExecution().GetWorkflowId() == "" || in.GetWorkflowType().GetName() == "" {
+	r.plugin.log.Debug("replay workflow request",
+		"run_id", runID,
+		"workflow_id", wfID,
+		"workflow_name", wfName,
+	)
+
+	if runID == "" || wfID == "" || wfName == "" {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.InvalidArgument),
 			Message: "run_id, workflow_id or workflow_name should not be empty",
 		}
 
-		r.plugin.log.Error("replay workflow request", "error", "run_id, workflow_id or workflow_name should not be empty")
+		r.plugin.log.Error("replay workflow request", "error", out.Status.Message)
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	iter := r.plugin.temporal.client.GetWorkflowHistory(ctx, in.GetWorkflowExecution().GetWorkflowId(), in.GetWorkflowExecution().GetRunId(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-
-	var hist history.History
-	for iter.HasNext() {
-		event, err := iter.Next()
-		if err != nil {
-			out.Status = &commonV1.Status{
-				Code:    int32(codes.Internal),
-				Message: err.Error(),
-			}
-
-			r.plugin.log.Error("history iteration error", "error", err)
-			return nil
-		}
-		hist.Events = append(hist.Events, event)
-	}
-
-	replayer, st := r.newReplayer(in.GetWorkflowType().GetName())
+	hist, st := r.fetchHistory(wfID, runID)
 	if st != nil {
 		out.Status = st
 		return nil
 	}
 
-	err := replayer.ReplayWorkflowHistory(sdklog.NewStructuredLogger(r.plugin.log), &hist)
+	replayer, st := r.newReplayer(wfName)
+	if st != nil {
+		out.Status = st
+		return nil
+	}
+
+	err := replayer.ReplayWorkflowHistory(sdklog.NewStructuredLogger(r.plugin.log), hist)
 	if err != nil {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.FailedPrecondition),
@@ -190,31 +190,44 @@ func (r *rpc) ReplayWorkflow(in *protoApi.ReplayRequest, out *protoApi.ReplayRes
 }
 
 func (r *rpc) DownloadWorkflowHistory(in *protoApi.ReplayRequest, out *protoApi.ReplayResponse) error {
-	r.plugin.log.Debug("replay workflow request",
-		"run_id", in.GetWorkflowExecution().GetRunId(),
-		"workflow_id", in.GetWorkflowExecution().GetWorkflowId(),
-		"save_path", in.GetSavePath())
+	wfID := in.GetWorkflowExecution().GetWorkflowId()
+	runID := in.GetWorkflowExecution().GetRunId()
+	savePath := in.GetSavePath()
 
-	if in.GetWorkflowExecution() == nil || in.GetWorkflowType() == nil || in.GetSavePath() == "" {
+	r.plugin.log.Debug("download workflow history request",
+		"run_id", runID,
+		"workflow_id", wfID,
+		"save_path", savePath,
+	)
+
+	if runID == "" || wfID == "" || savePath == "" {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.InvalidArgument),
 			Message: "run_id, workflow_id or save_path should not be empty",
 		}
 
+		r.plugin.log.Error("download workflow history request", "error", out.Status.Message)
 		return nil
 	}
 
-	if in.GetWorkflowExecution().GetRunId() == "" || in.GetWorkflowExecution().GetWorkflowId() == "" || in.GetWorkflowType().GetName() == "" {
+	hist, st := r.fetchHistory(wfID, runID)
+	if st != nil {
+		out.Status = st
+		return nil
+	}
+
+	data, err := protojson.Marshal(hist)
+	if err != nil {
 		out.Status = &commonV1.Status{
-			Code:    int32(codes.InvalidArgument),
-			Message: "run_id, workflow_id or save_path should not be empty",
+			Code:    int32(codes.Internal),
+			Message: err.Error(),
 		}
 
-		r.plugin.log.Error("replay workflow request", "error", "run_id, workflow_id or save_path should not be empty")
+		r.plugin.log.Error("history marshal error", "error", err)
 		return nil
 	}
 
-	file, err := os.Create(in.GetSavePath())
+	file, err := os.Create(savePath)
 	if err != nil {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.Internal),
@@ -225,53 +238,25 @@ func (r *rpc) DownloadWorkflowHistory(in *protoApi.ReplayRequest, out *protoApi.
 		return nil
 	}
 
-	defer func() {
-		err = file.Close()
-		if err != nil {
-			r.plugin.log.Error("failed to close the file", "error", err)
-		}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	iter := r.plugin.temporal.client.GetWorkflowHistory(ctx, in.GetWorkflowExecution().GetWorkflowId(), in.GetWorkflowExecution().GetRunId(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-
-	var hist history.History
-
-	for iter.HasNext() {
-		event, errn := iter.Next()
-		if errn != nil {
-			out.Status = &commonV1.Status{
-				Code:    int32(codes.Internal),
-				Message: errn.Error(),
-			}
-
-			r.plugin.log.Error("history iteration error", "error", errn)
-			return nil
-		}
-
-		hist.Events = append(hist.Events, event)
-	}
-
-	data, err := protojson.Marshal(&hist)
-	if err != nil {
+	_, writeErr := file.Write(data)
+	closeErr := file.Close()
+	if writeErr != nil {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.Internal),
-			Message: err.Error(),
+			Message: writeErr.Error(),
 		}
 
-		r.plugin.log.Error("history marshal error", "error", err)
+		r.plugin.log.Error("history write error", "error", writeErr)
 		return nil
 	}
 
-	_, err = file.Write(data)
-	if err != nil {
+	if closeErr != nil {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.Internal),
-			Message: err.Error(),
+			Message: closeErr.Error(),
 		}
 
-		r.plugin.log.Error("history marshal error", "error", err)
+		r.plugin.log.Error("failed to close the file", "error", closeErr)
 		return nil
 	}
 
@@ -279,48 +264,41 @@ func (r *rpc) DownloadWorkflowHistory(in *protoApi.ReplayRequest, out *protoApi.
 		Code: int32(codes.OK),
 	}
 
-	r.plugin.log.Debug("history saved", "location", in.GetSavePath())
+	r.plugin.log.Debug("history saved", "location", savePath)
 
 	return nil
 }
 
 func (r *rpc) ReplayFromJSON(in *protoApi.ReplayRequest, out *protoApi.ReplayResponse) error {
+	wfName := in.GetWorkflowType().GetName()
+	savePath := in.GetSavePath()
+	lastEventID := in.GetLastEventId()
+
 	r.plugin.log.Debug("replay from JSON request",
-		"workflow_name", in.GetWorkflowType().GetName(),
-		"save_path", in.GetSavePath(),
-		"last_event_id", in.GetLastEventId(),
+		"workflow_name", wfName,
+		"save_path", savePath,
+		"last_event_id", lastEventID,
 	)
 
-	if in.GetWorkflowType() == nil || in.GetSavePath() == "" {
+	if wfName == "" || savePath == "" {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.InvalidArgument),
 			Message: "workflow_name and save_path should not be empty",
 		}
 
-		r.plugin.log.Error("replay from JSON request", "error", "workflow_name and save_path should not be empty")
+		r.plugin.log.Error("replay from JSON request", "error", out.Status.Message)
 		return nil
 	}
 
-	if in.GetWorkflowType().GetName() == "" {
-		out.Status = &commonV1.Status{
-			Code:    int32(codes.InvalidArgument),
-			Message: "workflow_name should not be empty",
-		}
-
-		r.plugin.log.Error("replay from JSON request", "error", "workflow_name should not be empty")
-		return nil
-	}
-
-	replayer, st := r.newReplayer(in.GetWorkflowType().GetName())
+	replayer, st := r.newReplayer(wfName)
 	if st != nil {
 		out.Status = st
 		return nil
 	}
 
-	switch in.GetLastEventId() {
-	// we don't have last event ID
+	switch lastEventID {
 	case 0:
-		err := replayer.ReplayWorkflowHistoryFromJSONFile(sdklog.NewStructuredLogger(r.plugin.log), in.GetSavePath())
+		err := replayer.ReplayWorkflowHistoryFromJSONFile(sdklog.NewStructuredLogger(r.plugin.log), savePath)
 		if err != nil {
 			out.Status = &commonV1.Status{
 				Code:    int32(codes.FailedPrecondition),
@@ -331,15 +309,14 @@ func (r *rpc) ReplayFromJSON(in *protoApi.ReplayRequest, out *protoApi.ReplayRes
 			return nil
 		}
 	default:
-		// we have last event ID
-		err := replayer.ReplayPartialWorkflowHistoryFromJSONFile(sdklog.NewStructuredLogger(r.plugin.log), in.GetSavePath(), in.GetLastEventId())
+		err := replayer.ReplayPartialWorkflowHistoryFromJSONFile(sdklog.NewStructuredLogger(r.plugin.log), savePath, lastEventID)
 		if err != nil {
 			out.Status = &commonV1.Status{
 				Code:    int32(codes.FailedPrecondition),
 				Message: err.Error(),
 			}
 
-			r.plugin.log.Error("replay from JSON request (partial workflow history)", "id", in.GetLastEventId(), "error", err)
+			r.plugin.log.Error("replay from JSON request (partial workflow history)", "id", lastEventID, "error", err)
 			return nil
 		}
 	}
@@ -354,13 +331,15 @@ func (r *rpc) ReplayFromJSON(in *protoApi.ReplayRequest, out *protoApi.ReplayRes
 }
 
 func (r *rpc) ReplayWorkflowHistory(in *protoApi.History, out *protoApi.ReplayResponse) error {
+	wfName := in.GetWorkflowType().GetName()
+
 	r.plugin.log.Debug("replay from workflow history request",
-		"workflow_name", in.GetWorkflowType().GetName(),
+		"workflow_name", wfName,
 	)
 
-	if in.GetHistory() == nil || in.GetWorkflowType().GetName() == "" {
+	if in.GetHistory() == nil || wfName == "" {
 		out.Status = &commonV1.Status{
-			Code:    int32(codes.FailedPrecondition),
+			Code:    int32(codes.InvalidArgument),
 			Message: "workflow_name and/or history should not be empty",
 		}
 
@@ -368,7 +347,7 @@ func (r *rpc) ReplayWorkflowHistory(in *protoApi.History, out *protoApi.ReplayRe
 		return nil
 	}
 
-	replayer, st := r.newReplayer(in.GetWorkflowType().GetName())
+	replayer, st := r.newReplayer(wfName)
 	if st != nil {
 		out.Status = st
 		return nil
@@ -389,24 +368,88 @@ func (r *rpc) ReplayWorkflowHistory(in *protoApi.History, out *protoApi.ReplayRe
 		Code: int32(codes.OK),
 	}
 
-	r.plugin.log.Debug("replay workflow request finished successfully")
+	r.plugin.log.Debug("replay workflow history request finished successfully")
 
 	return nil
 }
 
-// newReplayer returns a replayer with the workflow definition registered under name.
-// It returns a FailedPrecondition status when the workflow definition is not initialized.
+func (r *rpc) fetchHistory(workflowID, runID string) (*history.History, *commonV1.Status) {
+	r.plugin.mu.RLock()
+	var tc tclient.Client
+	if r.plugin.temporal != nil {
+		tc = r.plugin.temporal.client
+	}
+	r.plugin.mu.RUnlock()
+
+	if tc == nil {
+		return nil, &commonV1.Status{
+			Code:    int32(codes.Internal),
+			Message: "temporal client is not initialized",
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	iter := tc.GetWorkflowHistory(ctx, workflowID, runID, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+
+	var hist history.History
+	for iter.HasNext() {
+		event, err := iter.Next()
+		if err != nil {
+			r.plugin.log.Error("history iteration error", "error", err)
+			return nil, &commonV1.Status{
+				Code:    int32(codes.Internal),
+				Message: err.Error(),
+			}
+		}
+
+		hist.Events = append(hist.Events, event)
+	}
+
+	return &hist, nil
+}
+
+// newReplayer returns a replayer configured with the plugin data converter, interceptors,
+// external storage, and workflow definition registered under name.
 func (r *rpc) newReplayer(name string) (worker.WorkflowReplayer, *commonV1.Status) {
 	wfDef := r.plugin.getWfDef()
 	if wfDef == nil {
 		return nil, &commonV1.Status{
-			Code:    int32(codes.FailedPrecondition),
+			Code:    int32(codes.Internal),
 			Message: "workflow definition is not initialized, retry in a second",
 		}
 	}
 
+	var (
+		dc           converter.DataConverter
+		extStorage   converter.ExternalStorage
+		interceptors []sdkinterceptor.WorkerInterceptor
+		resolveErr   error
+	)
+
+	r.plugin.mu.RLock()
+	if r.plugin.temporal != nil {
+		dc = r.plugin.temporal.dataConverter
+		extStorage = r.plugin.temporal.externalStorage
+		var enabledInterceptors []string
+		if r.plugin.config != nil {
+			enabledInterceptors = r.plugin.config.Interceptors
+		}
+		interceptors, resolveErr = aggregatedpool.ResolveInterceptors(r.plugin.temporal.interceptors, enabledInterceptors)
+	}
+	r.plugin.mu.RUnlock()
+
+	if resolveErr != nil {
+		return nil, &commonV1.Status{
+			Code:    int32(codes.Internal),
+			Message: resolveErr.Error(),
+		}
+	}
+
 	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
-		ExternalStorage: r.plugin.temporal.externalStorage,
+		DataConverter:   dc,
+		Interceptors:    interceptors,
+		ExternalStorage: extStorage,
 	})
 	if err != nil {
 		return nil, &commonV1.Status{

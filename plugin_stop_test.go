@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	protoApi "github.com/roadrunner-server/api-go/v6/temporal/v1"
 	"github.com/roadrunner-server/events"
 	"github.com/roadrunner-server/pool/v2/fsm"
 	"github.com/roadrunner-server/pool/v2/payload"
@@ -19,9 +20,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/roadrunner-temporal/v6/aggregatedpool"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -113,7 +116,7 @@ func TestDefinitionsAreReadableWhileStopping(t *testing.T) {
 	d.finish(t)
 }
 
-func TestRecordActivityHeartbeatDoesNotBlockWhileStopping(t *testing.T) {
+func TestRPCsDoNotBlockWhileStopping(t *testing.T) {
 	d := startDraining(t)
 	d.plugin.temporal.rrActivityDef.Store(aggregatedpool.NewActivityDefinition(nil, nil, slog.New(slog.DiscardHandler), false))
 
@@ -128,12 +131,23 @@ func TestRecordActivityHeartbeatDoesNotBlockWhileStopping(t *testing.T) {
 			TaskToken: []byte("missing-token"),
 		}, &hbResp)
 		assert.ErrorContains(t, hbErr, "heartbeat on non running activity")
+
+		replayResp := &protoApi.ReplayResponse{}
+		replayErr := rpcServer.ReplayWorkflow(&protoApi.ReplayRequest{
+			WorkflowType: &commonpb.WorkflowType{Name: "TestWorkflow"},
+			WorkflowExecution: &commonpb.WorkflowExecution{
+				WorkflowId: "wf-1",
+				RunId:      "run-1",
+			},
+		}, replayResp)
+		assert.NoError(t, replayErr)
+		assert.Equal(t, int32(codes.Internal), replayResp.GetStatus().GetCode())
 	}()
 
 	select {
 	case <-done:
 	case <-time.After(stopTestTimeout):
-		require.FailNow(t, "RecordActivityHeartbeat RPC blocked while the plugin was stopping")
+		require.FailNow(t, "RPC calls blocked while the plugin was stopping")
 	}
 
 	d.finish(t)
