@@ -5,7 +5,7 @@ declare(strict_types=1);
 use Temporal\Client\GRPC\ServiceClient;
 use Temporal\Client\WorkflowClient;
 use Temporal\Tests\Nexus\GreetingHandlerWorkflow;
-use Temporal\Tests\Nexus\GreetingService;
+use Temporal\Tests\Nexus\GreetingServiceHandler;
 use Temporal\Tests\Nexus\NexusCallerWorkflow;
 use Temporal\Tests\Nexus\WaitForCancelWorkflow;
 use Temporal\WorkerFactory;
@@ -16,6 +16,6 @@ $factory = WorkerFactory::create(client: WorkflowClient::create(ServiceClient::c
 $worker = $factory->newWorker('nexus');
 
 $worker->registerWorkflowTypes(NexusCallerWorkflow::class, GreetingHandlerWorkflow::class, WaitForCancelWorkflow::class);
-$worker->registerNexusServiceImplementation(new GreetingService());
+$worker->registerNexusServiceImplementation(new GreetingServiceHandler());
 
 $factory->run();
