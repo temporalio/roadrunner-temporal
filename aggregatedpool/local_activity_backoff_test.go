@@ -177,9 +177,10 @@ func runTaskExpectFlush(t *testing.T, wp *Workflow, codec *recordingCodec) []*in
 }
 
 func TestLocalActivityBackoffStartsTimerAndRetriesAfterTimer(t *testing.T) {
-	wp, env, _ := scheduleLocalActivityBackoff(t, 42, 1, 30*time.Second)
+	wp, env, _ := scheduleLocalActivityBackoff(t, 42, 3, 30*time.Second)
 	initialScheduledTime := env.params.ScheduledTime
 
+	env.now = env.now.Add(30 * time.Second)
 	env.fireTimer(nil, nil)
 	require.Len(t, wp.callbacks, 1)
 	require.Equal(t, 1, env.laCalls)
@@ -190,7 +191,7 @@ func TestLocalActivityBackoffStartsTimerAndRetriesAfterTimer(t *testing.T) {
 	require.Empty(t, wp.mq.Messages())
 	require.Zero(t, wp.inLoop)
 	require.Equal(t, 2, env.laCalls)
-	require.Equal(t, int32(2), env.params.Attempt)
+	require.Equal(t, int32(4), env.params.Attempt)
 	require.Equal(t, initialScheduledTime, env.params.ScheduledTime)
 
 	// Cancel targets the active local activity after the retry starts.
@@ -306,17 +307,17 @@ func TestLocalActivityConsecutiveBackoffRetries(t *testing.T) {
 		wantErrMsg  string
 	}{
 		{
-			name: "succeeds on attempt 3",
+			name: "succeeds on attempt 5",
 			finalResult: &bindings.LocalActivityResultWrapper{
 				Result: okPayload,
 			},
 			wantPayload: okPayload,
 		},
 		{
-			name: "fails terminally on attempt 3",
+			name: "fails terminally on attempt 5",
 			finalResult: &bindings.LocalActivityResultWrapper{
 				Err:     errors.New("exhausted"),
-				Attempt: 3,
+				Attempt: 5,
 				Backoff: 0,
 			},
 			wantErrMsg: "exhausted",
@@ -340,7 +341,8 @@ func TestLocalActivityConsecutiveBackoffRetries(t *testing.T) {
 			require.Equal(t, "LocalActivity Backoff", env.timerOptions.Summary)
 			require.Empty(t, wp.mq.Messages())
 
-			// Timer 1 fires and schedules attempt 2.
+			// Timer 1 fires after 15s and schedules attempt 2.
+			env.now = env.now.Add(15 * time.Second)
 			env.fireTimer(nil, nil)
 			wp.OnWorkflowTaskStarted(time.Second)
 			require.Equal(t, 2, env.laCalls)
@@ -348,10 +350,10 @@ func TestLocalActivityConsecutiveBackoffRetries(t *testing.T) {
 			require.Equal(t, initialScheduledTime, env.params.ScheduledTime)
 			require.Empty(t, wp.mq.Messages())
 
-			// Attempt 2 fails with 30s backoff.
+			// Local retries reach attempt 4 and fail with 30s backoff.
 			env.laHandler(&bindings.LocalActivityResultWrapper{
-				Err:     errors.New("attempt 2 failed"),
-				Attempt: 2,
+				Err:     errors.New("attempt 4 failed"),
+				Attempt: 4,
 				Backoff: 30 * time.Second,
 			})
 			wp.OnWorkflowTaskStarted(time.Second)
@@ -360,15 +362,16 @@ func TestLocalActivityConsecutiveBackoffRetries(t *testing.T) {
 			require.Equal(t, "LocalActivity Backoff", env.timerOptions.Summary)
 			require.Empty(t, wp.mq.Messages())
 
-			// Timer 2 fires and schedules attempt 3.
+			// Timer 2 fires after 30s and schedules attempt 5.
+			env.now = env.now.Add(30 * time.Second)
 			env.fireTimer(nil, nil)
 			wp.OnWorkflowTaskStarted(time.Second)
 			require.Equal(t, 3, env.laCalls)
-			require.Equal(t, int32(3), env.params.Attempt)
+			require.Equal(t, int32(5), env.params.Attempt)
 			require.Equal(t, initialScheduledTime, env.params.ScheduledTime)
 			require.Empty(t, wp.mq.Messages())
 
-			// Attempt 3 completes with the final outcome.
+			// Attempt 5 completes with the final outcome.
 			env.laHandler(tc.finalResult)
 			flushed := runTaskExpectFlush(t, wp, codec)
 
