@@ -123,14 +123,11 @@ func (p *Plugin) Init(cfg api.Configurer, log Logger, server api.Server) error {
 		switch p.config.Metrics.Driver {
 		case driverStatsd:
 			err = cfg.UnmarshalKey(metricsKey, &p.config.Metrics.Statsd)
-			if err != nil {
-				return errors.E(op, err)
-			}
-		default:
+		case "", driverPrometheus:
 			err = cfg.UnmarshalKey(metricsKey, &p.config.Metrics.Prometheus)
-			if err != nil {
-				return errors.E(op, err)
-			}
+		}
+		if err != nil {
+			return errors.E(op, err)
 		}
 	}
 

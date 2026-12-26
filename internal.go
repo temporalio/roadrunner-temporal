@@ -1,8 +1,10 @@
 package rrtemporal
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"time"
 
@@ -143,9 +145,7 @@ func (p *Plugin) getActDef() *aggregatedpool.Activity {
 }
 
 func (p *Plugin) initTemporalClient(phpSdkVersion string, flags map[string]string, dc converter.DataConverter) error {
-	if phpSdkVersion == "" {
-		phpSdkVersion = clientBaselineVersion
-	}
+	phpSdkVersion = cmp.Or(phpSdkVersion, clientBaselineVersion)
 
 	if val := flags[APIKey]; val != "" {
 		p.apiKey.Store(&val)
@@ -154,16 +154,7 @@ func (p *Plugin) initTemporalClient(phpSdkVersion string, flags map[string]strin
 	p.log.Debug("PHP-SDK version: " + phpSdkVersion)
 	worker.SetStickyWorkflowCacheSize(p.config.CacheSize)
 
-	// Clamp to sdk-go's accepted range so a bad value warns instead of panicking in Dial.
-	heartbeatInterval := p.config.WorkerHeartbeatInterval
-	switch {
-	case heartbeatInterval > 0 && heartbeatInterval < time.Second:
-		p.log.Warn("worker_heartbeat_interval below 1s, using 1s", "configured", heartbeatInterval)
-		heartbeatInterval = time.Second
-	case heartbeatInterval > 60*time.Second:
-		p.log.Warn("worker_heartbeat_interval above 60s, using 60s", "configured", heartbeatInterval)
-		heartbeatInterval = 60 * time.Second
-	}
+	heartbeatInterval := clampWorkerHeartbeatInterval(p.config.WorkerHeartbeatInterval, p.log)
 
 	dialOpts := make([]grpc.DialOption, 0, 2)
 	dialOpts = append(dialOpts, grpc.WithUnaryInterceptor(rewriteNameAndVersion(phpSdkVersion)))
@@ -206,6 +197,24 @@ func (p *Plugin) initTemporalClient(phpSdkVersion string, flags map[string]strin
 	p.log.Info("connected to temporal server", "address", p.config.Address)
 
 	return nil
+}
+
+// clampWorkerHeartbeatInterval bounds non-zero intervals to sdk-go's 1s to 60s range.
+func clampWorkerHeartbeatInterval(heartbeatInterval time.Duration, log *slog.Logger) time.Duration {
+	switch {
+	case heartbeatInterval != 0 && heartbeatInterval < time.Second:
+		if log != nil {
+			log.Warn("worker_heartbeat_interval below 1s, using 1s", "configured", heartbeatInterval)
+		}
+		return time.Second
+	case heartbeatInterval > 60*time.Second:
+		if log != nil {
+			log.Warn("worker_heartbeat_interval above 60s, using 60s", "configured", heartbeatInterval)
+		}
+		return 60 * time.Second
+	default:
+		return heartbeatInterval
+	}
 }
 
 // connectError describes a failed connection to the Temporal server: it names the
