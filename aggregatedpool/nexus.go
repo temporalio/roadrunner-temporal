@@ -2,20 +2,20 @@ package aggregatedpool
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"net/url"
 	"sync/atomic"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
-	"github.com/roadrunner-server/goridge/v4/pkg/frame"
-	"github.com/roadrunner-server/pool/v2/payload"
 	"github.com/temporalio/roadrunner-temporal/v6/api"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
 	commonpb "go.temporal.io/api/common/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/temporalnexus"
 )
 
 // nexusOperationErrorType is the ApplicationFailure type for failed Nexus operations.
@@ -30,6 +30,7 @@ type NexusHandler struct {
 	seqID     atomic.Uint64
 }
 
+// NewNexusHandler constructs a NexusHandler backed by pool.
 func NewNexusHandler(codec api.Codec, pool api.Pool, log *slog.Logger, namespace string) *NexusHandler {
 	return &NexusHandler{
 		codec:     codec,
@@ -62,6 +63,7 @@ func (op *nexusOperation) Start(ctx context.Context, input converter.RawValue, o
 			Operation:       op.name,
 			Namespace:       h.namespace,
 			TaskQueue:       op.taskQueue,
+			Endpoint:        nexusEndpoint(ctx),
 			RequestID:       options.RequestID,
 			Callback:        options.CallbackURL,
 			CallbackHeaders: options.CallbackHeader,
@@ -93,6 +95,7 @@ func (op *nexusOperation) Cancel(ctx context.Context, token string, options nexu
 			Operation:      op.name,
 			Namespace:      h.namespace,
 			TaskQueue:      op.taskQueue,
+			Endpoint:       nexusEndpoint(ctx),
 			OperationToken: token,
 			Headers:        options.Header,
 		},
@@ -132,6 +135,13 @@ func (h *NexusHandler) CreateNexusService(taskQueue, serviceName string, operati
 
 // roundTrip sends msg to the worker pool and decodes one reply message.
 func (h *NexusHandler) roundTrip(ctx context.Context, taskQueue string, msg *internal.Message, what string) (*internal.Message, error) {
+	if temporalnexus.IsNexusOperation(ctx) {
+		if mh := temporalnexus.GetMetricsHandler(ctx); mh != nil {
+			mh.Gauge(RrMetricName).Update(float64(h.pool.QueueSize()))
+			defer mh.Gauge(RrMetricName).Update(float64(h.pool.QueueSize()))
+		}
+	}
+
 	pl := getPld()
 	defer putPld(pl)
 
@@ -139,25 +149,21 @@ func (h *NexusHandler) roundTrip(ctx context.Context, taskQueue string, msg *int
 		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "encode "+what+" request", err)
 	}
 
-	ch := make(chan struct{}, 1)
-	result, err := h.pool.Exec(ctx, pl, ch)
+	result, err := h.pool.Exec(ctx, pl, closedStopCh)
 	if err != nil {
 		return nil, newNexusHandlerError(nexus.HandlerErrorTypeUnavailable, nexus.HandlerErrorRetryBehaviorRetryable, "exec "+what+" request", err)
 	}
 
-	var raw *payload.Payload
-	select {
-	case pld := <-result:
-		if pld.Error() != nil {
-			return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorUnspecified, "nexus worker exec error", pld.Error())
-		}
-		if pld.Payload().Flags&frame.STREAM != 0 {
-			ch <- struct{}{}
+	raw, err := readResponse(result, errWorkerEmptyResponse)
+	if err != nil {
+		switch {
+		case stderrors.Is(err, errStreamingNotSupported):
 			return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorNonRetryable, "streaming is not supported", nil)
+		case stderrors.Is(err, errWorkerEmptyResponse):
+			return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorRetryable, "nexus worker empty response", nil)
+		default:
+			return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorUnspecified, "nexus worker exec error", err)
 		}
-		raw = pld.Payload()
-	default:
-		return nil, newNexusHandlerError(nexus.HandlerErrorTypeInternal, nexus.HandlerErrorRetryBehaviorRetryable, "nexus worker empty response", nil)
 	}
 
 	out := make([]*internal.Message, 0, 1)
@@ -202,6 +208,14 @@ func (h *NexusHandler) decodeStartReply(ctx context.Context, retMsg *internal.Me
 			nexus.HandlerErrorRetryBehaviorNonRetryable,
 			fmt.Sprintf("unexpected nexus reply command %T", retMsg.Command), nil)
 	}
+}
+
+func nexusEndpoint(ctx context.Context) string {
+	if !temporalnexus.IsNexusOperation(ctx) {
+		return ""
+	}
+
+	return temporalnexus.GetOperationInfo(ctx).Endpoint
 }
 
 func nexusLinksToInternal(links []nexus.Link) []internal.NexusLink {

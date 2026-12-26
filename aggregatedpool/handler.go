@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/roadrunner-server/errors"
@@ -17,11 +16,10 @@ import (
 
 const (
 	completed string = "completed"
-	// update types
+	// valExec requests update validation and execution in one round-trip.
 	valExec string = "validate_execute"
 )
 
-// execution context.
 func (wp *Workflow) getContext() *internal.Context {
 	return &internal.Context{
 		TaskQueue:              wp.env.WorkflowInfo().TaskQueueName,
@@ -37,56 +35,45 @@ func (wp *Workflow) getContext() *internal.Context {
 func (wp *Workflow) handleUpdate(name string, id string, input *commonpb.Payloads, header *commonpb.Header, callbacks bindings.UpdateCallbacks) {
 	wp.log.Debug("update request received", "RunID", wp.env.WorkflowInfo().WorkflowExecution.RunID, "name", name, "id", id)
 
-	// save update name
-	wp.updatesQueue[name] = struct{}{}
 	rid := wp.env.WorkflowInfo().WorkflowExecution.RunID
 
-	// this callback executed in the OnTick function
-	updatesQueueCb := func() {
-		// validate callback
+	// Append directly to wp.callbacks to keep exact protocol arrival order across replays.
+	wp.callbacks = append(wp.callbacks, func() {
 		wp.updateValidateCb[id] = func(msg *internal.Message) {
 			wp.log.Debug("validate request callback", "RunID", wp.env.WorkflowInfo().WorkflowExecution.RunID, "name", name, "id", id, "is_replaying", wp.env.IsReplaying(), "result", msg)
-			if !wp.env.IsReplaying() {
-				// before acceptance, we have only one option - reject
-				if msg.Failure != nil {
-					callbacks.Reject(temporal.GetDefaultFailureConverter().FailureToError(msg.Failure))
-					return
-				}
+			if !wp.env.IsReplaying() && msg.Failure != nil {
+				callbacks.Reject(wp.failureConverter().FailureToError(msg.Failure))
+				return
 			}
 
-			// update should be accepted on validating
 			callbacks.Accept()
 		}
 
-		// execute callback
 		wp.updateCompleteCb[id] = func(msg *internal.Message) {
 			wp.log.Debug("update request callback", "RunID", wp.env.WorkflowInfo().WorkflowExecution.RunID, "name", name, "id", id, "result", msg)
 			if msg.Failure != nil {
-				callbacks.Complete(nil, temporal.GetDefaultFailureConverter().FailureToError(msg.Failure))
+				callbacks.Complete(nil, wp.failureConverter().FailureToError(msg.Failure))
 				return
 			}
 
 			callbacks.Complete(msg.Payloads, nil)
 		}
 
-		// push validate command
 		wp.mq.PushCommand(
 			&internal.InvokeUpdate{
 				RunID:    rid,
 				UpdateID: id,
 				Name:     name,
 				Type:     valExec,
+				Replay:   wp.env.IsReplaying(),
 			},
 			input,
 			header,
-			wp.getWorkflowWorkerPid(),
+			0,
 		)
-	}
-
-	wp.env.QueueUpdate(name, updatesQueueCb)
+	})
 }
 
-// schedule cancel command
 func (wp *Workflow) handleCancel() {
 	wp.mq.PushCommand(
 		internal.CancelWorkflow{
@@ -95,11 +82,10 @@ func (wp *Workflow) handleCancel() {
 		},
 		nil,
 		wp.header,
-		wp.getWorkflowWorkerPid(),
+		0,
 	)
 }
 
-// schedule the signal processing
 func (wp *Workflow) handleSignal(name string, input *commonpb.Payloads, header *commonpb.Header) error {
 	wp.log.Debug("signal request", "RunID", wp.env.WorkflowInfo().WorkflowExecution.RunID, "name", name)
 	wp.mq.PushCommand(
@@ -109,49 +95,39 @@ func (wp *Workflow) handleSignal(name string, input *commonpb.Payloads, header *
 		},
 		input,
 		header,
-		wp.getWorkflowWorkerPid(),
+		0,
 	)
 
 	return nil
 }
 
-// Handle query in blocking mode.
 func (wp *Workflow) handleQuery(queryType string, queryArgs *commonpb.Payloads, header *commonpb.Header) (*commonpb.Payloads, error) {
 	const op = errors.Op("workflow_process_handle_query")
 
 	wp.log.Debug("query request", "RunID", wp.env.WorkflowInfo().WorkflowExecution.RunID, "name", queryType)
 
-	result, err := wp.runCommand(internal.InvokeQuery{
+	result, err := wp.runCommand(context.Background(), internal.InvokeQuery{
 		RunID: wp.env.WorkflowInfo().WorkflowExecution.RunID,
 		Name:  queryType,
 	}, queryArgs, header)
-
 	if err != nil {
 		return nil, errors.E(op, err)
 	}
 
 	if result.Failure != nil {
-		return nil, errors.E(op, temporal.GetDefaultFailureConverter().FailureToError(result.Failure))
+		// Return the Temporal error unwrapped so the SDK preserves failure type, details, and cause.
+		return nil, wp.failureConverter().FailureToError(result.Failure)
 	}
 
 	return result.Payloads, nil
 }
 
-// Workflow incoming command
 func (wp *Workflow) handleMessage(msg *internal.Message) error {
 	const op = errors.Op("handleMessage")
 
 	switch command := msg.Command.(type) {
 	case *internal.ExecuteActivity:
-		wp.log.Debug("activity request", "ID", msg.ID)
-		params := command.ActivityParams(wp.env, msg.Payloads, msg.Header)
-		activityID := wp.env.ExecuteActivity(params, wp.createCallback(msg.ID, "activity"))
-
-		wp.canceller.Register(msg.ID, func() error {
-			wp.log.Debug("registering activity canceller", "activityID", activityID.String())
-			wp.env.RequestCancelActivity(activityID)
-			return nil
-		})
+		wp.handleExecuteActivity(msg, command)
 
 	case *internal.ExecuteLocalActivity:
 		wp.log.Debug("local activity request", "ID", msg.ID)
@@ -159,283 +135,40 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 		wp.executeLocalActivity(msg.ID, params)
 
 	case *internal.ExecuteChildWorkflow:
-		wp.log.Debug("execute child workflow request", "ID", msg.ID)
-		params := command.WorkflowParams(wp.env, msg.Payloads, msg.Header)
-
-		// always use deterministic id
-		if params.WorkflowID == "" {
-			nextID := atomic.AddUint64(&wp.seqID, 1)
-			params.WorkflowID = wp.env.WorkflowInfo().WorkflowExecution.RunID + "_" + strconv.FormatUint(nextID, 10)
-		}
-
-		wp.env.ExecuteChildWorkflow(params, wp.createCallback(msg.ID, "ExecuteChildWorkflow"), func(r bindings.WorkflowExecution, e error) {
-			wp.ids.Push(msg.ID, r, e)
-		})
-
-		wp.canceller.Register(msg.ID, func() error {
-			wp.env.RequestCancelChildWorkflow(params.Namespace, params.WorkflowID, "")
-			return nil
-		})
+		wp.handleExecuteChildWorkflow(msg, command)
 
 	case *internal.GetChildWorkflowExecution:
-		wp.log.Debug("get child workflow execution request", "ID", msg.ID)
-		wp.ids.Listen(command.ID, func(w bindings.WorkflowExecution, err error) {
-			cl := wp.createCallback(msg.ID, "GetChildWorkflow")
-
-			if err != nil {
-				cl(nil, err)
-				return
-			}
-
-			p, er := wp.env.GetDataConverter().ToPayloads(w)
-			if er != nil {
-				panic(er)
-			}
-
-			cl(p, err)
-		})
+		wp.handleGetChildWorkflowExecution(msg, command)
 
 	case *internal.NewTimer:
-		wp.log.Debug("timer request", "ID", msg.ID)
-		timerID := wp.env.NewTimer(command.ToDuration(), workflow.TimerOptions{
-			Summary: command.Summary,
-		}, nil, wp.createCallback(msg.ID, "NewTimer"))
-		wp.canceller.Register(msg.ID, func() error {
-			if timerID != nil {
-				wp.log.Debug("cancel timer request", "timerID", timerID.String())
-				wp.env.RequestCancelTimer(*timerID)
-			}
-			return nil
-		})
+		wp.handleNewTimer(msg, command)
 
 	case *internal.GetVersion:
-		wp.log.Debug("get version request", "ID", msg.ID)
-		version := wp.env.GetVersion(
-			command.ChangeID,
-			workflow.Version(command.MinSupported),
-			workflow.Version(command.MaxSupported),
-			nil,
-		)
-
-		result, err := wp.env.GetDataConverter().ToPayloads(version)
-		if err != nil {
-			return errors.E(op, err)
-		}
-
-		wp.mq.PushResponse(msg.ID, result, wp.getWorkflowWorkerPid())
-		err = wp.flushQueue()
-		if err != nil {
-			return errors.E(op, err)
-		}
+		return wp.handleGetVersion(msg, command)
 
 	case *internal.SideEffect:
-		wp.log.Debug("side-effect request", "ID", msg.ID)
-		wp.env.SideEffect(
-			func() (*commonpb.Payloads, error) {
-				return msg.Payloads, nil
-			},
-			wp.createContinuableCallback(msg.ID, "SideEffect"),
-			command.Summary,
-			nil,
-		)
+		return wp.handleSideEffect(msg, command)
 
 	case *internal.UpdateCompleted:
-		wp.log.Debug("complete update request", "update id", command.ID)
-
-		if command.ID == "" {
-			wp.log.Error("update id is empty, can't complete update", "workflow id", wp.env.WorkflowInfo().WorkflowExecution.ID, "run id", wp.env.WorkflowInfo().WorkflowExecution.RunID)
-			return errors.Str("update id is empty, can't complete update")
-		}
-
-		if _, ok := wp.updateCompleteCb[command.ID]; !ok {
-			wp.log.Warn("no such update ID, can't complete update", "requested id", command.ID)
-			// TODO(rustatian): error here?
-			return nil
-		}
-
-		wp.updateCompleteCb[command.ID](msg)
-		delete(wp.updateCompleteCb, command.ID)
+		return wp.handleUpdateCompleted(msg, command)
 
 	case *internal.UpdateValidated:
-		wp.log.Debug("validate update request", "update id", command.ID)
-
-		if command.ID == "" {
-			wp.log.Error("update id is empty, can't validate update", "workflow id", wp.env.WorkflowInfo().WorkflowExecution.ID, "run id", wp.env.WorkflowInfo().WorkflowExecution.RunID)
-			return errors.Str("update id is empty, can't validate update")
-		}
-
-		if _, ok := wp.updateValidateCb[command.ID]; !ok {
-			wp.log.Warn("no such update ID, can't validate update", "requested id", command.ID)
-			// TODO(rustatian): error here?
-			return nil
-		}
-
-		wp.updateValidateCb[command.ID](msg)
-		delete(wp.updateValidateCb, command.ID)
-		// delete updateCompleteCb in case of error
-		if msg.Failure != nil {
-			delete(wp.updateCompleteCb, command.ID)
-		}
+		return wp.handleUpdateValidated(msg, command)
 
 	case *internal.CompleteWorkflow:
-		wp.log.Debug("complete workflow request", "ID", msg.ID)
-		result, _ := wp.env.GetDataConverter().ToPayloads(completed)
-		wp.mq.PushResponse(msg.ID, result, wp.getWorkflowWorkerPid())
-
-		if msg.Failure == nil {
-			wp.env.Complete(msg.Payloads, nil)
-			return nil
-		}
-
-		wp.env.Complete(nil, temporal.GetDefaultFailureConverter().FailureToError(msg.Failure))
+		return wp.handleCompleteWorkflow(msg)
 
 	case *internal.ContinueAsNew:
-		wp.log.Debug("continue-as-new request", "ID", msg.ID, "name", command.Name)
-		result, _ := wp.env.GetDataConverter().ToPayloads(completed)
-		wp.mq.PushResponse(msg.ID, result, wp.getWorkflowWorkerPid())
-
-		wp.env.Complete(nil, &workflow.ContinueAsNewError{
-			WorkflowType: &bindings.WorkflowType{
-				Name: command.Name,
-			},
-			Input:               msg.Payloads,
-			Header:              msg.Header,
-			TaskQueueName:       command.Options.TaskQueueName,
-			WorkflowRunTimeout:  command.Options.WorkflowRunTimeout,
-			WorkflowTaskTimeout: command.Options.WorkflowTaskTimeout,
-		})
+		return wp.handleContinueAsNew(msg, command)
 
 	case *internal.UpsertWorkflowSearchAttributes:
 		wp.log.Debug("upsert search attributes request", "ID", msg.ID)
-		err := wp.env.UpsertSearchAttributes(command.SearchAttributes, nil)
-		if err != nil {
+		if err := wp.env.UpsertSearchAttributes(command.SearchAttributes, nil); err != nil {
 			return errors.E(op, err)
 		}
 
 	case *internal.UpsertWorkflowTypedSearchAttributes:
-		wp.log.Debug("upsert typed search attributes request", "ID", msg.ID, "search_attributes", command.SearchAttributes)
-		var sau []temporal.SearchAttributeUpdate
-
-		for k, v := range command.SearchAttributes {
-			if v.Operation != internal.TypedSearchAttributeOperationUnset && v.Value == nil {
-				wp.log.Warn("field value is not set", "key", k)
-				continue
-			}
-
-			switch v.Type {
-			case internal.BoolType:
-				if v.Operation == internal.TypedSearchAttributeOperationUnset {
-					sau = append(sau, temporal.NewSearchAttributeKeyBool(k).ValueUnset())
-					continue
-				}
-
-				if tt, ok := v.Value.(bool); ok {
-					sau = append(sau, temporal.NewSearchAttributeKeyBool(k).ValueSet(tt))
-				} else {
-					wp.log.Warn("field value is not a bool type", "key", k, "value", v.Value)
-				}
-
-			case internal.FloatType:
-				if v.Operation == internal.TypedSearchAttributeOperationUnset {
-					sau = append(sau, temporal.NewSearchAttributeKeyFloat64(k).ValueUnset())
-					continue
-				}
-
-				if tt, ok := v.Value.(float64); ok {
-					sau = append(sau, temporal.NewSearchAttributeKeyFloat64(k).ValueSet(tt))
-				} else {
-					wp.log.Warn("field value is not a float64 type", "key", k, "value", v.Value)
-				}
-
-			case internal.IntType:
-				if v.Operation == internal.TypedSearchAttributeOperationUnset {
-					sau = append(sau, temporal.NewSearchAttributeKeyInt64(k).ValueUnset())
-					continue
-				}
-
-				switch ti := v.Value.(type) {
-				case float64:
-					sau = append(sau, temporal.NewSearchAttributeKeyInt64(k).ValueSet(int64(ti)))
-				case string:
-					i, err := strconv.ParseInt(ti, 10, 64)
-					if err != nil {
-						wp.log.Warn("failed to parse int", "error", err)
-						continue
-					}
-					sau = append(sau, temporal.NewSearchAttributeKeyInt64(k).ValueSet(i))
-				default:
-					wp.log.Warn("field value is not an int type", "key", k, "value", v.Value)
-				}
-
-			case internal.KeywordType:
-				if v.Operation == internal.TypedSearchAttributeOperationUnset {
-					sau = append(sau, temporal.NewSearchAttributeKeyKeyword(k).ValueUnset())
-					continue
-				}
-
-				if tt, ok := v.Value.(string); ok {
-					sau = append(sau, temporal.NewSearchAttributeKeyKeyword(k).ValueSet(tt))
-				} else {
-					wp.log.Warn("field value is not a string type", "key", k, "value", v.Value)
-				}
-			case internal.KeywordListType:
-				if v.Operation == internal.TypedSearchAttributeOperationUnset {
-					sau = append(sau, temporal.NewSearchAttributeKeyKeywordList(k).ValueUnset())
-					continue
-				}
-
-				switch tt := v.Value.(type) {
-				case []any:
-					var res []string
-					for _, v := range tt {
-						if s, ok := v.(string); ok {
-							res = append(res, s)
-						}
-					}
-					sau = append(sau, temporal.NewSearchAttributeKeyKeywordList(k).ValueSet(res))
-				default:
-					wp.log.Warn("field value is not a []string (strings array) type", "key", k, "value", v.Value)
-				}
-
-			case internal.StringType:
-				if v.Operation == internal.TypedSearchAttributeOperationUnset {
-					sau = append(sau, temporal.NewSearchAttributeKeyString(k).ValueUnset())
-					continue
-				}
-
-				if tt, ok := v.Value.(string); ok {
-					sau = append(sau, temporal.NewSearchAttributeKeyString(k).ValueSet(tt))
-				} else {
-					wp.log.Warn("field value is not a string type", "key", k, "value", v.Value)
-				}
-			case internal.DatetimeType:
-				if v.Operation == internal.TypedSearchAttributeOperationUnset {
-					sau = append(sau, temporal.NewSearchAttributeKeyTime(k).ValueUnset())
-					continue
-				}
-
-				if tt, ok := v.Value.(string); ok {
-					tm, err := time.Parse(time.RFC3339, tt)
-					if err != nil {
-						return errors.E(op, fmt.Errorf("failed to parse time into RFC3339: %w", err))
-					}
-
-					sau = append(sau, temporal.NewSearchAttributeKeyTime(k).ValueSet(tm))
-				} else {
-					wp.log.Warn("bool field value is not a bool type", "key", k, "value", v.Value)
-				}
-			}
-		}
-
-		if len(sau) == 0 {
-			wp.log.Warn("search attributes called, but no attributes were set")
-			return nil
-		}
-
-		err := wp.env.UpsertTypedSearchAttributes(temporal.NewSearchAttributes(sau...), nil)
-		if err != nil {
-			return errors.E(op, err)
-		}
+		return wp.handleUpsertTypedSearchAttributes(msg, command)
 
 	case *internal.SignalExternalWorkflow:
 		wp.log.Debug("signal external workflow request", "ID", msg.ID)
@@ -464,117 +197,27 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 		)
 
 	case *internal.Cancel:
-		wp.log.Debug("cancel request", "ID", msg.ID)
-		err := wp.canceller.Cancel(command.CommandIDs...)
-		if err != nil {
-			return errors.E(op, err)
-		}
-
-		result, _ := wp.env.GetDataConverter().ToPayloads(completed)
-		wp.mq.PushResponse(msg.ID, result, wp.getWorkflowWorkerPid())
-
-		err = wp.flushQueue()
-		if err != nil {
-			return errors.E(op, err)
-		}
+		return wp.handleCancelCommand(msg, command)
 
 	case *internal.Panic:
 		wp.log.Debug("panic", "failure", msg.Failure.String())
-		// do not wrap error to pass it directly to Temporal
-		return temporal.GetDefaultFailureConverter().FailureToError(msg.Failure)
+		// Return unwrapped so Temporal receives the exact failure error.
+		return wp.failureConverter().FailureToError(msg.Failure)
 
 	case *internal.UpsertMemo:
 		wp.log.Debug("upsert memo request", "ID", msg.ID, "memos", command.Memo)
 		if len(command.Memo) == 0 {
 			return nil
 		}
-
-		err := wp.env.UpsertMemo(command.Memo, nil)
-		if err != nil {
+		if err := wp.env.UpsertMemo(command.Memo, nil); err != nil {
 			return errors.E(op, err)
 		}
 
 	case *internal.ExecuteNexusOperation:
-		wp.log.Debug("nexus operation request",
-			"ID", msg.ID,
-			"endpoint", command.Endpoint,
-			"service", command.Service,
-			"operation", command.Operation,
-		)
-
-		params, err := command.NexusOperationParams(msg.Payloads)
-		if err != nil {
-			return errors.E(op, err)
-		}
-
-		var inlineErr error
-		completionCb := wp.createCallback(msg.ID, "ExecuteNexusOperation")
-		startedCb := func(token string, err error) {
-			if wp.deliverInline() {
-				wp.nexusStarted.Push(msg.ID, token, err)
-				return
-			}
-			wp.callbacks = append(wp.callbacks, func() {
-				wp.nexusStarted.Push(msg.ID, token, err)
-			})
-		}
-
-		nexusSeq := wp.env.ExecuteNexusOperation(
-			params,
-			func(result *commonpb.Payload, err error) {
-				if err != nil {
-					inlineErr = err
-				}
-				payloads := &commonpb.Payloads{}
-				if result != nil {
-					payloads.Payloads = []*commonpb.Payload{result}
-				}
-				completionCb(payloads, err)
-			},
-			startedCb,
-		)
-
-		// ExecuteNexusOperation returns 0 when metadata encoding fails and runs the completion callback inline.
-		if nexusSeq == 0 {
-			if inlineErr != nil {
-				wp.nexusStarted.Push(msg.ID, "", inlineErr)
-			}
-			break
-		}
-
-		cancelType := workflow.NexusOperationCancellationType(command.Options.CancellationType)
-		wp.canceller.Register(msg.ID, func() error {
-			if cancelType == workflow.NexusOperationCancellationTypeAbandon {
-				wp.log.Debug("abandon nexus operation request", "seq", nexusSeq)
-				wp.env.AbandonNexusOperation(nexusSeq)
-				return nil
-			}
-			wp.log.Debug("cancel nexus operation request", "seq", nexusSeq)
-			wp.env.RequestCancelNexusOperation(nexusSeq)
-			return nil
-		})
+		return wp.handleExecuteNexusOperation(msg, command)
 
 	case *internal.GetNexusOperationStarted:
-		wp.log.Debug("get nexus operation started", "ID", msg.ID, "startID", command.ID)
-
-		// Discard the entry after consumption so a fast operation stays available until PHP requests it.
-		wp.nexusStarted.Listen(command.ID, func(token string, err error) {
-			defer wp.nexusStarted.Discard(command.ID)
-			wp.pendingFlush = true
-			if err != nil {
-				wp.mq.PushError(msg.ID, temporal.GetDefaultFailureConverter().ErrorToFailure(err), wp.getWorkflowWorkerPid())
-				return
-			}
-			payloads, convErr := wp.env.GetDataConverter().ToPayloads(internal.NexusStartEnvelope{
-				Async: token != "",
-				Token: token,
-			})
-			if convErr != nil {
-				wp.mq.PushError(msg.ID, temporal.GetDefaultFailureConverter().ErrorToFailure(convErr), wp.getWorkflowWorkerPid())
-				return
-			}
-			wp.mq.PushResponse(msg.ID, payloads, wp.getWorkflowWorkerPid())
-		})
+		wp.handleGetNexusOperationStarted(msg, command)
 
 	default:
 		return errors.E(op, errors.Str("undefined command"))
@@ -583,10 +226,562 @@ func (wp *Workflow) handleMessage(msg *internal.Message) error {
 	return nil
 }
 
+func (wp *Workflow) handleExecuteActivity(msg *internal.Message, command *internal.ExecuteActivity) {
+	wp.log.Debug("activity request", "ID", msg.ID)
+	params := command.ActivityParams(wp.env, msg.Payloads, msg.Header)
+
+	var finished bool
+	cb := wp.createCallback(msg.ID, "activity")
+	activityID := wp.env.ExecuteActivity(params, func(result *commonpb.Payloads, err error) {
+		finished = true
+		cb(result, err)
+	})
+	if finished {
+		return
+	}
+
+	wp.canceller.Register(msg.ID, func() error {
+		wp.log.Debug("canceling activity", "activityID", activityID.String())
+		wp.env.RequestCancelActivity(activityID)
+		return nil
+	})
+}
+
+func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *internal.ExecuteChildWorkflow) {
+	wp.log.Debug("execute child workflow request", "ID", msg.ID)
+	params := command.WorkflowParams(wp.env, msg.Payloads, msg.Header)
+
+	// Always generate a deterministic child workflow ID when none is provided.
+	if params.WorkflowID == "" {
+		nextID := wp.seqID.Add(1)
+		params.WorkflowID = wp.env.WorkflowInfo().WorkflowExecution.RunID + "_" + strconv.FormatUint(nextID, 10)
+	}
+
+	var (
+		started         bool
+		startedCalled   bool
+		cancelRequested bool
+		finished        bool
+		returned        bool
+		inlineErr       error
+	)
+	completionCb := wp.createCallback(msg.ID, "ExecuteChildWorkflow")
+
+	wp.env.ExecuteChildWorkflow(
+		params,
+		func(result *commonpb.Payloads, err error) {
+			finished = true
+			if err != nil {
+				inlineErr = err
+			}
+			if returned {
+				wp.ids.Discard(msg.ID)
+			}
+			completionCb(result, err)
+		},
+		func(r bindings.WorkflowExecution, e error) {
+			startedCalled = true
+			if e == nil {
+				started = true
+				if cancelRequested && !finished {
+					// Defer cancellation until workflow task execution so command state matches sdk-go.
+					cancelChild := func() {
+						if !finished {
+							wp.env.RequestCancelChildWorkflow(params.Namespace, params.WorkflowID, "")
+						}
+					}
+					if wp.inLoop.Load() {
+						cancelChild()
+					} else {
+						wp.callbacks = append(wp.callbacks, cancelChild)
+					}
+				}
+			}
+			wp.ids.Push(msg.ID, r, e)
+		},
+	)
+	returned = true
+
+	if finished {
+		if !startedCalled && inlineErr != nil {
+			wp.ids.Push(msg.ID, bindings.WorkflowExecution{}, inlineErr)
+		}
+		return
+	}
+
+	wp.canceller.Register(msg.ID, func() error {
+		if finished {
+			return nil
+		}
+		if started {
+			wp.env.RequestCancelChildWorkflow(params.Namespace, params.WorkflowID, "")
+			return nil
+		}
+		cancelRequested = true
+		return nil
+	})
+}
+
+func (wp *Workflow) handleGetChildWorkflowExecution(msg *internal.Message, command *internal.GetChildWorkflowExecution) {
+	wp.log.Debug("get child workflow execution request", "ID", msg.ID)
+	wp.ids.Listen(command.ID, func(w bindings.WorkflowExecution, err error) {
+		defer wp.ids.Discard(command.ID)
+		cl := wp.createCallback(msg.ID, "GetChildWorkflow")
+
+		if err != nil {
+			cl(nil, err)
+			return
+		}
+
+		p, er := wp.env.GetDataConverter().ToPayloads(w)
+		if er != nil {
+			cl(nil, er)
+			return
+		}
+
+		cl(p, nil)
+	})
+}
+
+func (wp *Workflow) handleNewTimer(msg *internal.Message, command *internal.NewTimer) {
+	wp.log.Debug("timer request", "ID", msg.ID)
+	timerID := wp.env.NewTimer(command.ToDuration(), workflow.TimerOptions{
+		Summary: command.Summary,
+	}, nil, wp.createCallback(msg.ID, "NewTimer"))
+	if timerID == nil {
+		return
+	}
+
+	wp.canceller.Register(msg.ID, func() error {
+		wp.log.Debug("cancel timer request", "timerID", timerID.String())
+		wp.env.RequestCancelTimer(*timerID)
+		return nil
+	})
+}
+
+func (wp *Workflow) handleGetVersion(msg *internal.Message, command *internal.GetVersion) error {
+	const op = errors.Op("handleMessage")
+
+	wp.log.Debug("get version request", "ID", msg.ID)
+	version := wp.env.GetVersion(
+		command.ChangeID,
+		workflow.Version(command.MinSupported),
+		workflow.Version(command.MaxSupported),
+		nil,
+	)
+
+	result, err := wp.env.GetDataConverter().ToPayloads(version)
+	if err != nil {
+		return errors.E(op, err)
+	}
+
+	wp.mq.PushResponse(msg.ID, result, 0)
+	if err = wp.flushQueue(); err != nil {
+		return errors.E(op, err)
+	}
+
+	return nil
+}
+
+func (wp *Workflow) handleSideEffect(msg *internal.Message, command *internal.SideEffect) error {
+	wp.log.Debug("side-effect request", "ID", msg.ID)
+
+	var flushErr error
+	wp.env.SideEffect(
+		func() (*commonpb.Payloads, error) {
+			return msg.Payloads, nil
+		},
+		func(result *commonpb.Payloads, err error) {
+			wp.log.Debug("executing side-effect callback", "ID", msg.ID)
+			if err != nil {
+				wp.mq.PushError(msg.ID, wp.failureConverter().ErrorToFailure(err), 0)
+				wp.pendingFlush = true
+				return
+			}
+
+			wp.mq.PushResponse(msg.ID, result, 0)
+			flushErr = wp.flushQueue()
+		},
+		command.Summary,
+		nil,
+	)
+
+	return flushErr
+}
+
+func (wp *Workflow) handleUpdateCompleted(msg *internal.Message, command *internal.UpdateCompleted) error {
+	wp.log.Debug("complete update request", "update id", command.ID)
+
+	if command.ID == "" {
+		wp.log.Error("update id is empty, can't complete update", "workflow id", wp.env.WorkflowInfo().WorkflowExecution.ID, "run id", wp.env.WorkflowInfo().WorkflowExecution.RunID)
+		return errors.Str("update id is empty, can't complete update")
+	}
+
+	cb, ok := wp.updateCompleteCb[command.ID]
+	if !ok {
+		// Ignore unknown update IDs because stale replies can arrive after rejection or close.
+		wp.log.Warn("no such update ID, can't complete update", "requested id", command.ID)
+		return nil
+	}
+
+	cb(msg)
+	delete(wp.updateCompleteCb, command.ID)
+	return nil
+}
+
+func (wp *Workflow) handleUpdateValidated(msg *internal.Message, command *internal.UpdateValidated) error {
+	wp.log.Debug("validate update request", "update id", command.ID)
+
+	if command.ID == "" {
+		wp.log.Error("update id is empty, can't validate update", "workflow id", wp.env.WorkflowInfo().WorkflowExecution.ID, "run id", wp.env.WorkflowInfo().WorkflowExecution.RunID)
+		return errors.Str("update id is empty, can't validate update")
+	}
+
+	cb, ok := wp.updateValidateCb[command.ID]
+	if !ok {
+		// Ignore unknown update IDs because stale replies can arrive after close.
+		wp.log.Warn("no such update ID, can't validate update", "requested id", command.ID)
+		return nil
+	}
+
+	cb(msg)
+	delete(wp.updateValidateCb, command.ID)
+	// Delete updateCompleteCb only when validation actually rejected the update (never during replay).
+	if msg.Failure != nil && !wp.env.IsReplaying() {
+		delete(wp.updateCompleteCb, command.ID)
+	}
+	return nil
+}
+
+func (wp *Workflow) handleCompleteWorkflow(msg *internal.Message) error {
+	const op = errors.Op("handleMessage")
+
+	wp.log.Debug("complete workflow request", "ID", msg.ID)
+	result, err := wp.completedPayloads()
+	if err != nil {
+		return errors.E(op, err)
+	}
+	wp.mq.PushResponse(msg.ID, result, 0)
+	wp.completed = true
+
+	if msg.Failure == nil {
+		wp.env.Complete(msg.Payloads, nil)
+		return nil
+	}
+
+	wp.env.Complete(nil, wp.failureConverter().FailureToError(msg.Failure))
+	return nil
+}
+
+func (wp *Workflow) handleContinueAsNew(msg *internal.Message, command *internal.ContinueAsNew) error {
+	const op = errors.Op("handleMessage")
+
+	wp.log.Debug("continue-as-new request", "ID", msg.ID, "name", command.Name)
+	result, err := wp.completedPayloads()
+	if err != nil {
+		return errors.E(op, err)
+	}
+	wp.mq.PushResponse(msg.ID, result, 0)
+	wp.completed = true
+
+	wp.env.Complete(nil, &workflow.ContinueAsNewError{
+		WorkflowType: &bindings.WorkflowType{
+			Name: command.Name,
+		},
+		Input:               msg.Payloads,
+		Header:              msg.Header,
+		TaskQueueName:       command.Options.TaskQueueName,
+		WorkflowRunTimeout:  command.Options.WorkflowRunTimeout,
+		WorkflowTaskTimeout: command.Options.WorkflowTaskTimeout,
+	})
+	return nil
+}
+
+func (wp *Workflow) handleCancelCommand(msg *internal.Message, command *internal.Cancel) error {
+	const op = errors.Op("handleMessage")
+
+	wp.log.Debug("cancel request", "ID", msg.ID)
+	if err := wp.canceller.Cancel(command.CommandIDs...); err != nil {
+		return errors.E(op, err)
+	}
+
+	result, err := wp.completedPayloads()
+	if err != nil {
+		return errors.E(op, err)
+	}
+	wp.mq.PushResponse(msg.ID, result, 0)
+	wp.pendingFlush = true
+	return nil
+}
+
+func (wp *Workflow) handleUpsertTypedSearchAttributes(msg *internal.Message, command *internal.UpsertWorkflowTypedSearchAttributes) error {
+	const op = errors.Op("handleMessage")
+
+	wp.log.Debug("upsert typed search attributes request", "ID", msg.ID, "search_attributes", command.SearchAttributes)
+	sau := make([]temporal.SearchAttributeUpdate, 0, len(command.SearchAttributes))
+
+	for k, v := range command.SearchAttributes {
+		if v == nil {
+			wp.log.Warn("field value is not set", "key", k)
+			continue
+		}
+		if v.Operation != internal.TypedSearchAttributeOperationUnset && v.Value == nil {
+			wp.log.Warn("field value is not set", "key", k)
+			continue
+		}
+
+		update, err := wp.buildTypedSearchAttributeUpdate(k, v)
+		if err != nil {
+			return errors.E(op, err)
+		}
+		if update != nil {
+			sau = append(sau, update)
+		}
+	}
+
+	if len(sau) == 0 {
+		wp.log.Warn("search attributes called, but no attributes were set")
+		return nil
+	}
+
+	if err := wp.env.UpsertTypedSearchAttributes(temporal.NewSearchAttributes(sau...), nil); err != nil {
+		return errors.E(op, err)
+	}
+
+	return nil
+}
+
+func (wp *Workflow) buildTypedSearchAttributeUpdate(k string, v *internal.TypedSearchAttribute) (temporal.SearchAttributeUpdate, error) {
+	switch v.Type {
+	case internal.BoolType:
+		if v.Operation == internal.TypedSearchAttributeOperationUnset {
+			return temporal.NewSearchAttributeKeyBool(k).ValueUnset(), nil
+		}
+		if tt, ok := v.Value.(bool); ok {
+			return temporal.NewSearchAttributeKeyBool(k).ValueSet(tt), nil
+		}
+		wp.log.Warn("field value is not a bool type", "key", k, "value", v.Value)
+
+	case internal.FloatType:
+		if v.Operation == internal.TypedSearchAttributeOperationUnset {
+			return temporal.NewSearchAttributeKeyFloat64(k).ValueUnset(), nil
+		}
+		if tt, ok := v.Value.(float64); ok {
+			return temporal.NewSearchAttributeKeyFloat64(k).ValueSet(tt), nil
+		}
+		wp.log.Warn("field value is not a float64 type", "key", k, "value", v.Value)
+
+	case internal.IntType:
+		if v.Operation == internal.TypedSearchAttributeOperationUnset {
+			return temporal.NewSearchAttributeKeyInt64(k).ValueUnset(), nil
+		}
+		switch ti := v.Value.(type) {
+		case int64:
+			return temporal.NewSearchAttributeKeyInt64(k).ValueSet(ti), nil
+		case float64:
+			return temporal.NewSearchAttributeKeyInt64(k).ValueSet(int64(ti)), nil
+		case string:
+			i, err := strconv.ParseInt(ti, 10, 64)
+			if err != nil {
+				wp.log.Warn("failed to parse int", "error", err)
+				return nil, nil
+			}
+			return temporal.NewSearchAttributeKeyInt64(k).ValueSet(i), nil
+		default:
+			wp.log.Warn("field value is not an int type", "key", k, "value", v.Value)
+		}
+
+	case internal.KeywordType:
+		if v.Operation == internal.TypedSearchAttributeOperationUnset {
+			return temporal.NewSearchAttributeKeyKeyword(k).ValueUnset(), nil
+		}
+		if tt, ok := v.Value.(string); ok {
+			return temporal.NewSearchAttributeKeyKeyword(k).ValueSet(tt), nil
+		}
+		wp.log.Warn("field value is not a string type", "key", k, "value", v.Value)
+
+	case internal.KeywordListType:
+		if v.Operation == internal.TypedSearchAttributeOperationUnset {
+			return temporal.NewSearchAttributeKeyKeywordList(k).ValueUnset(), nil
+		}
+		switch tt := v.Value.(type) {
+		case []any:
+			res := make([]string, 0, len(tt))
+			for _, elem := range tt {
+				if s, ok := elem.(string); ok {
+					res = append(res, s)
+				}
+			}
+			return temporal.NewSearchAttributeKeyKeywordList(k).ValueSet(res), nil
+		default:
+			wp.log.Warn("field value is not a []string (strings array) type", "key", k, "value", v.Value)
+		}
+
+	case internal.StringType:
+		if v.Operation == internal.TypedSearchAttributeOperationUnset {
+			return temporal.NewSearchAttributeKeyString(k).ValueUnset(), nil
+		}
+		if tt, ok := v.Value.(string); ok {
+			return temporal.NewSearchAttributeKeyString(k).ValueSet(tt), nil
+		}
+		wp.log.Warn("field value is not a string type", "key", k, "value", v.Value)
+
+	case internal.DatetimeType:
+		if v.Operation == internal.TypedSearchAttributeOperationUnset {
+			return temporal.NewSearchAttributeKeyTime(k).ValueUnset(), nil
+		}
+		if tt, ok := v.Value.(string); ok {
+			tm, err := time.Parse(time.RFC3339, tt)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse time into RFC3339: %w", err)
+			}
+			return temporal.NewSearchAttributeKeyTime(k).ValueSet(tm), nil
+		}
+		wp.log.Warn("datetime field value is not a string type", "key", k, "value", v.Value)
+	}
+
+	return nil, nil
+}
+
+func (wp *Workflow) handleExecuteNexusOperation(msg *internal.Message, command *internal.ExecuteNexusOperation) error {
+	const op = errors.Op("handleMessage")
+
+	wp.log.Debug("nexus operation request",
+		"ID", msg.ID,
+		"endpoint", command.Endpoint,
+		"service", command.Service,
+		"operation", command.Operation,
+	)
+
+	params, err := command.NexusOperationParams(msg.Payloads)
+	if err != nil {
+		return errors.E(op, err)
+	}
+
+	var (
+		inlineErr error
+		started   bool
+		returned  bool
+	)
+	completionCb := wp.createCallback(msg.ID, "ExecuteNexusOperation")
+	startedCb := func(token string, err error) {
+		started = true
+		if wp.deliverInline() {
+			wp.nexusStarted.Push(msg.ID, token, err)
+			return
+		}
+		wp.callbacks = append(wp.callbacks, func() {
+			wp.nexusStarted.Push(msg.ID, token, err)
+		})
+	}
+
+	nexusSeq := wp.env.ExecuteNexusOperation(
+		params,
+		func(result *commonpb.Payload, err error) {
+			if err != nil {
+				inlineErr = err
+			}
+			payloads := &commonpb.Payloads{}
+			if result != nil {
+				payloads.Payloads = []*commonpb.Payload{result}
+			}
+			completionCb(payloads, err)
+			if returned {
+				cleanup := func() {
+					wp.nexusStarted.Discard(msg.ID)
+					delete(wp.nexusAbandonOps, msg.ID)
+				}
+				if wp.inLoop.Load() {
+					cleanup()
+				} else {
+					wp.callbacks = append(wp.callbacks, cleanup)
+				}
+			}
+		},
+		startedCb,
+	)
+	returned = true
+
+	// ExecuteNexusOperation returns 0 when metadata encoding fails and runs the completion callback inline.
+	if nexusSeq == 0 {
+		if inlineErr != nil {
+			wp.nexusStarted.Push(msg.ID, "", inlineErr)
+		}
+		return nil
+	}
+
+	cancelType := workflow.NexusOperationCancellationType(command.Options.CancellationType)
+	if cancelType == workflow.NexusOperationCancellationTypeAbandon {
+		if wp.nexusAbandonOps == nil {
+			wp.nexusAbandonOps = make(map[uint64]struct{})
+		}
+		wp.nexusAbandonOps[msg.ID] = struct{}{}
+	}
+
+	wp.canceller.Register(msg.ID, func() error {
+		if cancelType == workflow.NexusOperationCancellationTypeAbandon {
+			wp.log.Debug("abandon nexus operation request", "seq", nexusSeq)
+			delete(wp.nexusAbandonOps, msg.ID)
+			wp.env.AbandonNexusOperation(nexusSeq)
+			// Resolve pending GetNexusOperationStarted without pushing a response for ExecuteNexusOperation's ID,
+			// because sdk-php Scope::onRequest already rejected the start request locally.
+			if !started {
+				wp.nexusStarted.Push(msg.ID, "", temporal.NewCanceledError())
+			}
+			wp.nexusStarted.Discard(msg.ID)
+			return nil
+		}
+		wp.log.Debug("cancel nexus operation request", "seq", nexusSeq)
+		wp.env.RequestCancelNexusOperation(nexusSeq)
+		return nil
+	})
+
+	return nil
+}
+
+func (wp *Workflow) handleGetNexusOperationStarted(msg *internal.Message, command *internal.GetNexusOperationStarted) {
+	wp.log.Debug("get nexus operation started", "ID", msg.ID, "startID", command.ID)
+
+	delivered := false
+	// Discard the entry after consumption so a fast operation stays available until PHP requests it.
+	wp.nexusStarted.Listen(command.ID, func(token string, err error) {
+		delivered = true
+		wp.canceller.Discard(msg.ID)
+		defer wp.nexusStarted.Discard(command.ID)
+		wp.pendingFlush = true
+		if err != nil {
+			wp.mq.PushError(msg.ID, wp.failureConverter().ErrorToFailure(err), 0)
+			return
+		}
+		payloads, convErr := wp.env.GetDataConverter().ToPayloads(internal.NexusStartEnvelope{
+			Async: token != "",
+			Token: token,
+		})
+		if convErr != nil {
+			wp.mq.PushError(msg.ID, wp.failureConverter().ErrorToFailure(convErr), 0)
+			return
+		}
+		wp.mq.PushResponse(msg.ID, payloads, 0)
+	})
+
+	// Register a canceller only for Abandon operations so TryCancel/WaitRequested/WaitCompleted
+	// continue waiting for the SDK's lifecycle callback.
+	if !delivered {
+		if _, isAbandon := wp.nexusAbandonOps[command.ID]; isAbandon {
+			wp.canceller.Register(msg.ID, func() error {
+				wp.nexusStarted.Discard(command.ID)
+				wp.pendingFlush = true
+				wp.mq.PushError(msg.ID, wp.failureConverter().ErrorToFailure(temporal.NewCanceledError()), 0)
+				return nil
+			})
+		}
+	}
+}
+
 func (wp *Workflow) executeLocalActivity(id uint64, params bindings.ExecuteLocalActivityParams) {
 	activityID := wp.env.ExecuteLocalActivity(params, wp.createLocalActivityCallback(id, params))
 	wp.canceller.Register(id, func() error {
-		wp.log.Debug("registering local activity canceller", "activityID", activityID.String())
+		wp.log.Debug("canceling local activity", "activityID", activityID.String())
 		wp.env.RequestCancelLocalActivity(activityID)
 		return nil
 	})
@@ -602,10 +797,12 @@ func (wp *Workflow) retryLocalActivity(id uint64, params bindings.ExecuteLocalAc
 			wp.executeLocalActivity(id, params)
 		})
 	})
+	if timerID == nil {
+		return
+	}
+
 	wp.canceller.Register(id, func() error {
-		if timerID != nil {
-			wp.env.RequestCancelTimer(*timerID)
-		}
+		wp.env.RequestCancelTimer(*timerID)
 		return nil
 	})
 }
@@ -622,16 +819,15 @@ func (wp *Workflow) createLocalActivityCallback(id uint64, params bindings.Execu
 				return
 			}
 			wp.log.Debug("error", "error", lar.Err, "attempt", lar.Attempt, "backoff", lar.Backoff)
-			wp.mq.PushError(id, temporal.GetDefaultFailureConverter().ErrorToFailure(lar.Err), wp.getWorkflowWorkerPid())
+			wp.mq.PushError(id, wp.failureConverter().ErrorToFailure(lar.Err), 0)
 			return
 		}
 
 		wp.log.Debug("pushing local activity response", "ID", id)
-		wp.mq.PushResponse(id, lar.Result, wp.getWorkflowWorkerPid())
+		wp.mq.PushResponse(id, lar.Result, 0)
 	}
 
 	return func(lar *bindings.LocalActivityResultWrapper) {
-		// timer cancel callback can happen inside the loop
 		if wp.deliverInline() {
 			wp.log.Debug("calling local activity callback IN LOOP", "ID", id)
 			callback(lar)
@@ -652,17 +848,16 @@ func (wp *Workflow) createCallback(id uint64, t string) bindings.ResultHandler {
 
 		if err != nil {
 			wp.log.Debug("error", "error", err, "type", t)
-			wp.mq.PushError(id, temporal.GetDefaultFailureConverter().ErrorToFailure(err), wp.getWorkflowWorkerPid())
+			wp.mq.PushError(id, wp.failureConverter().ErrorToFailure(err), 0)
 			return
 		}
 
 		wp.log.Debug("pushing response", "ID", id, "type", t)
-		// fetch original payload
-		wp.mq.PushResponse(id, result, wp.getWorkflowWorkerPid())
+		wp.mq.PushResponse(id, result, 0)
 	}
 
 	return func(result *commonpb.Payloads, err error) {
-		// timer cancel callback can happen inside the loop
+		// Timer cancel callbacks can run inside the active workflow task loop.
 		if wp.deliverInline() {
 			wp.log.Debug("calling callback IN LOOP", "ID", id, "type", t)
 			callback(result, err)
@@ -676,31 +871,18 @@ func (wp *Workflow) createCallback(id uint64, t string) bindings.ResultHandler {
 	}
 }
 
-// callback to be called inside the queue processing, adds new messages at the end of the queue
-func (wp *Workflow) createContinuableCallback(id uint64, t string) bindings.ResultHandler {
-	return func(result *commonpb.Payloads, err error) {
-		wp.log.Debug("executing continuable callback", "ID", id, "type", t)
-		wp.canceller.Discard(id)
-
-		if err != nil {
-			wp.mq.PushError(id, temporal.GetDefaultFailureConverter().ErrorToFailure(err), wp.getWorkflowWorkerPid())
-			return
-		}
-
-		wp.mq.PushResponse(id, result, wp.getWorkflowWorkerPid())
-		err = wp.flushQueue()
-		if err != nil {
-			panic(err)
-		}
-	}
-}
-
-// Exchange messages between host and pool processes and add new commands to the queue.
+// flushQueue sends queued workflow commands to PHP and appends returned commands to wp.pipeline.
 func (wp *Workflow) flushQueue() error {
 	const op = errors.Op("flush_queue")
 
-	if len(wp.mq.Messages()) == 0 {
+	queued := wp.mq.Messages()
+	if len(queued) == 0 {
 		return nil
+	}
+
+	pid := wp.getWorkflowWorkerPid()
+	for _, m := range queued {
+		m.WorkflowWorkerPID = pid
 	}
 
 	if wp.mh != nil {
@@ -710,25 +892,22 @@ func (wp *Workflow) flushQueue() error {
 
 	pl := getPld()
 	defer putPld(pl)
-	err := wp.codec.Encode(wp.getContext(), pl, wp.mq.Messages()...)
+	if err := wp.codec.Encode(wp.getContext(), pl, queued...); err != nil {
+		return err
+	}
+
+	result, err := wp.pool.Exec(context.Background(), pl, closedStopCh)
 	if err != nil {
 		return err
 	}
 
-	ch := make(chan struct{}, 1)
-	result, err := wp.pool.Exec(context.Background(), pl, ch)
-	if err != nil {
-		return err
-	}
-
-	r, err := readResponse(result, ch, "worker empty response")
+	r, err := readResponse(result, errWorkerEmptyResponse)
 	if err != nil {
 		return errors.E(op, err)
 	}
 
 	msgs := make([]*internal.Message, 0, 2)
-	err = wp.codec.Decode(r, &msgs)
-	if err != nil {
+	if err = wp.codec.Decode(r, &msgs); err != nil {
 		return err
 	}
 	wp.mq.Flush()
@@ -738,41 +917,36 @@ func (wp *Workflow) flushQueue() error {
 	return nil
 }
 
-// Run single command and return a single result.
-func (wp *Workflow) runCommand(cmd any, payloads *commonpb.Payloads, header *commonpb.Header) (*internal.Message, error) {
+// runCommand executes one blocking workflow command (query, stack trace, or destroy) on the workflow pool.
+func (wp *Workflow) runCommand(ctx context.Context, cmd any, payloads *commonpb.Payloads, header *commonpb.Header) (*internal.Message, error) {
 	const op = errors.Op("workflow_process_runcommand")
-	msg := &internal.Message{}
-	// attempt to prevent sending the response from the dead worker
 
+	msg := &internal.Message{}
 	wp.mq.AllocateMessage(cmd, payloads, header, msg, wp.getWorkflowWorkerPid())
 
 	if wp.mh != nil {
-		wp.mh.Gauge(RrMetricName).Update(float64(wp.pool.QueueSize()))
-		defer wp.mh.Gauge(RrMetricName).Update(float64(wp.pool.QueueSize()))
+		wp.mh.Gauge(RrWorkflowsMetricName).Update(float64(wp.pool.QueueSize()))
+		defer wp.mh.Gauge(RrWorkflowsMetricName).Update(float64(wp.pool.QueueSize()))
 	}
 
 	pl := getPld()
 	defer putPld(pl)
-	err := wp.codec.Encode(wp.getContext(), pl, msg)
+	if err := wp.codec.Encode(wp.getContext(), pl, msg); err != nil {
+		return nil, err
+	}
+
+	result, err := wp.pool.Exec(ctx, pl, closedStopCh)
 	if err != nil {
 		return nil, err
 	}
 
-	// todo(rustatian): do we need a timeout here??
-	ch := make(chan struct{}, 1)
-	result, err := wp.pool.Exec(context.Background(), pl, ch)
-	if err != nil {
-		return nil, err
-	}
-
-	r, err := readResponse(result, ch, "worker empty response")
+	r, err := readResponse(result, errWorkerEmptyResponse)
 	if err != nil {
 		return nil, errors.E(op, err)
 	}
 
-	msgs := make([]*internal.Message, 0, 2)
-	err = wp.codec.Decode(r, &msgs)
-	if err != nil {
+	msgs := make([]*internal.Message, 0, 1)
+	if err = wp.codec.Decode(r, &msgs); err != nil {
 		return nil, err
 	}
 
@@ -784,12 +958,10 @@ func (wp *Workflow) runCommand(cmd any, payloads *commonpb.Payloads, header *com
 }
 
 func (wp *Workflow) getWorkflowWorkerPid() int {
-	wp.log.Debug("fetching workflow worker pid")
 	wfw := wp.pool.Workers()
 	if len(wfw) > 0 {
-		wp.log.Debug("workflow worker pid found", "pid", int(wfw[0].Pid()))
 		return int(wfw[0].Pid())
 	}
-	wp.log.Debug("workflow worker pid not found")
+
 	return 0
 }

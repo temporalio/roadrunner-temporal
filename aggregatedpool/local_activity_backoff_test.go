@@ -123,7 +123,7 @@ func startLocalActivityWorkflow(t *testing.T, id uint64) (*Workflow, *backoffStu
 	require.Equal(t, env.now, env.params.ScheduledTime)
 	require.Empty(t, wp.callbacks)
 	require.Empty(t, wp.mq.Messages())
-	require.Zero(t, wp.inLoop)
+	require.False(t, wp.inLoop.Load())
 
 	return wp, env, codec
 }
@@ -144,7 +144,7 @@ func scheduleLocalActivityBackoff(t *testing.T, id uint64, attempt int32, backof
 
 	require.Empty(t, wp.callbacks)
 	require.Empty(t, wp.mq.Messages())
-	require.Zero(t, wp.inLoop)
+	require.False(t, wp.inLoop.Load())
 	require.Equal(t, 1, env.timerCount)
 	require.Equal(t, backoff, env.timerDuration)
 	require.Equal(t, "LocalActivity Backoff", env.timerOptions.Summary)
@@ -171,7 +171,7 @@ func runTaskExpectFlush(t *testing.T, wp *Workflow, codec *recordingCodec) []*in
 	require.True(t, codec.called)
 	require.ErrorContains(t, err, codec.flushErr.Error())
 	require.Empty(t, wp.callbacks)
-	require.Zero(t, wp.inLoop)
+	require.False(t, wp.inLoop.Load())
 
 	return codec.flushed
 }
@@ -189,7 +189,7 @@ func TestLocalActivityBackoffStartsTimerAndRetriesAfterTimer(t *testing.T) {
 
 	require.Empty(t, wp.callbacks)
 	require.Empty(t, wp.mq.Messages())
-	require.Zero(t, wp.inLoop)
+	require.False(t, wp.inLoop.Load())
 	require.Equal(t, 2, env.laCalls)
 	require.Equal(t, int32(4), env.params.Attempt)
 	require.Equal(t, initialScheduledTime, env.params.ScheduledTime)

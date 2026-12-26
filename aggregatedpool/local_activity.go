@@ -2,12 +2,11 @@ package aggregatedpool
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
+	"uuid"
 
-	"log/slog"
-
-	"github.com/google/uuid"
 	"github.com/roadrunner-server/errors"
 	"github.com/roadrunner-server/goridge/v4/pkg/frame"
 	"github.com/roadrunner-server/pool/v2/payload"
@@ -19,13 +18,27 @@ import (
 	"go.temporal.io/sdk/temporal"
 )
 
+var (
+	errStreamingNotSupported       = errors.Str("streaming is not supported")
+	errWorkerEmptyResponse         = errors.Str("worker empty response")
+	errActivityWorkerEmptyResponse = errors.Str("activity worker empty response")
+	// closedStopCh immediately stops unexpected stream frames without allocating a channel per exec.
+	closedStopCh = func() chan struct{} { //nolint:gochecknoglobals // shared closed stop channel avoids per-exec allocations
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}()
+)
+
+// LocalActivityFn executes local activities through the RoadRunner activity pool.
 type LocalActivityFn struct {
 	codec api.Codec
 	pool  api.Pool
 	log   *slog.Logger
-	seqID uint64
+	seqID atomic.Uint64
 }
 
+// NewLocalActivityFn creates a LocalActivityFn backed by pool.
 func NewLocalActivityFn(codec api.Codec, pool api.Pool, log *slog.Logger) *LocalActivityFn {
 	return &LocalActivityFn{
 		codec: codec,
@@ -34,66 +47,46 @@ func NewLocalActivityFn(codec api.Codec, pool api.Pool, log *slog.Logger) *Local
 	}
 }
 
+// ExecuteLA dispatches a local activity invocation to PHP and returns its result payloads.
 func (la *LocalActivityFn) ExecuteLA(ctx context.Context, hdr *commonpb.Header, args *commonpb.Payloads) (*commonpb.Payloads, error) {
 	const op = errors.Op("activity_pool_execute_activity")
 
-	var info = tActivity.GetInfo(ctx)
-	info.TaskToken = []byte(uuid.NewString())
-	mh := tActivity.GetMetricsHandler(ctx)
-	// if the mh is not nil, record the RR metric
-	if mh != nil {
+	info := tActivity.GetInfo(ctx)
+	info.TaskToken = []byte(uuid.New().String())
+	if mh := tActivity.GetMetricsHandler(ctx); mh != nil {
 		mh.Gauge(RrMetricName).Update(float64(la.pool.QueueSize()))
 		defer mh.Gauge(RrMetricName).Update(float64(la.pool.QueueSize()))
 	}
 
-	var msg = &internal.Message{
-		ID: atomic.AddUint64(&la.seqID, 1),
+	header := api.ActivityHeadersFromCtx(ctx)
+	if header == nil {
+		header = hdr
+	}
+
+	msg := &internal.Message{
+		ID: la.seqID.Add(1),
 		Command: internal.InvokeLocalActivity{
 			Name: info.ActivityType.Name,
 			Info: info,
 		},
 		Payloads: args,
-		Header:   hdr,
+		Header:   header,
 	}
 
 	la.log.Debug("executing local activity fn", "ID", msg.ID, "task-queue", info.TaskQueue, "la ID", info.ActivityID)
 
-	pl := getPld()
-	defer putPld(pl)
-
-	err := la.codec.Encode(
-		&internal.Context{
-			TaskQueue: info.TaskQueue,
-		}, pl, msg)
+	retPld, err := execSingleMessage(ctx, op, la.codec, la.pool, info.TaskQueue, msg, errWorkerEmptyResponse, "invalid local activity worker response")
 	if err != nil {
 		return nil, err
 	}
 
-	ch := make(chan struct{}, 1)
-	result, err := la.pool.Exec(ctx, pl, ch)
-	if err != nil {
-		return nil, errors.E(op, err)
-	}
-
-	r, err := readResponse(result, ch, "worker empty response")
-	if err != nil {
-		return nil, errors.E(op, err)
-	}
-
-	out := make([]*internal.Message, 0, 2)
-	err = la.codec.Decode(r, &out)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(out) != 1 {
-		return nil, errors.E(op, errors.Str("invalid local activity worker response"))
-	}
-
-	retPld := out[0]
 	if retPld.Failure != nil {
 		if retPld.Failure.Message == doNotCompleteOnReturn {
-			return nil, tActivity.ErrResultPending
+			return nil, temporal.NewNonRetryableApplicationError(
+				"local activities do not support doNotCompleteOnReturn",
+				"UnsupportedOperation",
+				nil,
+			)
 		}
 
 		return nil, temporal.GetDefaultFailureConverter().FailureToError(retPld.Failure)
@@ -102,7 +95,7 @@ func (la *LocalActivityFn) ExecuteLA(ctx context.Context, hdr *commonpb.Header, 
 	return retPld.Payloads, nil
 }
 
-var pldP = sync.Pool{ //nolint:gochecknoglobals
+var pldP = sync.Pool{ //nolint:gochecknoglobals // shared payload pool reduces allocations across exec calls
 	New: func() any {
 		return &payload.Payload{}
 	},
@@ -119,21 +112,66 @@ func putPld(pld *payload.Payload) {
 	pldP.Put(pld)
 }
 
-// readResponse reads the pool.Exec result. It sends a stop signal to stopCh for a stream response.
-func readResponse(result chan *staticPool.PExec, stopCh chan struct{}, emptyMsg string) (*payload.Payload, error) {
+// execSingleMessage encodes msg, executes it on pool, and decodes one reply message.
+func execSingleMessage(
+	ctx context.Context,
+	op errors.Op,
+	codec api.Codec,
+	pool api.Pool,
+	taskQueue string,
+	msg *internal.Message,
+	emptyErr error,
+	invalidMsg string,
+) (*internal.Message, error) {
+	pl := getPld()
+	defer putPld(pl)
+
+	if err := codec.Encode(&internal.Context{TaskQueue: taskQueue}, pl, msg); err != nil {
+		return nil, err
+	}
+
+	result, err := pool.Exec(ctx, pl, closedStopCh)
+	if err != nil {
+		return nil, errors.E(op, err)
+	}
+
+	r, err := readResponse(result, emptyErr)
+	if err != nil {
+		return nil, errors.E(op, err)
+	}
+
+	out := make([]*internal.Message, 0, 1)
+	if err = codec.Decode(r, &out); err != nil {
+		return nil, err
+	}
+
+	if len(out) != 1 {
+		return nil, errors.E(op, errors.Str(invalidMsg))
+	}
+
+	return out[0], nil
+}
+
+// readResponse reads one non-streaming reply payload from a pool.Exec result channel.
+func readResponse(result chan *staticPool.PExec, emptyErr error) (*payload.Payload, error) {
 	select {
-	case pld := <-result:
+	case pld, ok := <-result:
+		if !ok || pld == nil {
+			return nil, emptyErr
+		}
 		if pld.Error() != nil {
 			return nil, pld.Error()
 		}
-		// streaming is not supported
-		if pld.Payload().Flags&frame.STREAM != 0 {
-			stopCh <- struct{}{}
-			return nil, errors.Str("streaming is not supported")
+		raw := pld.Payload()
+		if raw == nil {
+			return nil, emptyErr
+		}
+		if raw.Flags&frame.STREAM != 0 {
+			return nil, errStreamingNotSupported
 		}
 
-		return pld.Payload(), nil
+		return raw, nil
 	default:
-		return nil, errors.Str(emptyMsg)
+		return nil, emptyErr
 	}
 }

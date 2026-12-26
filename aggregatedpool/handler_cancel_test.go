@@ -13,7 +13,9 @@ import (
 	"github.com/temporalio/roadrunner-temporal/v6/queue"
 	"github.com/temporalio/roadrunner-temporal/v6/registry"
 	"go.temporal.io/api/sdk/v1"
+	"go.temporal.io/sdk/converter"
 	bindings "go.temporal.io/sdk/internalbindings"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 )
 
@@ -37,6 +39,10 @@ func (e *cancelStubEnv) WorkflowInfo() *workflow.Info {
 }
 
 func (e *cancelStubEnv) GetCancellationReason() string { return e.cause }
+
+func (e *cancelStubEnv) GetFailureConverter() converter.FailureConverter {
+	return temporal.GetDefaultFailureConverter()
+}
 
 func (e *cancelStubEnv) ExecuteChildWorkflow(_ bindings.ExecuteWorkflowParams, _ bindings.ResultHandler, startedHandler func(bindings.WorkflowExecution, error)) {
 	startedHandler(bindings.WorkflowExecution{}, nil)
