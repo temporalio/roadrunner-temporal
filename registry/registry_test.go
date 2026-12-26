@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,8 +81,8 @@ func TestRegistry_ConcurrentListenPushDeliversExactlyOnce(t *testing.T) {
 			<-start
 			reg.Listen(id, func(val uint64, err error) {
 				calls.Add(1)
-				require.Equal(t, id, val)
-				require.NoError(t, err)
+				assert.Equal(t, id, val)
+				assert.NoError(t, err)
 				reg.Discard(id)
 			})
 		})

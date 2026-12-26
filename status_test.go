@@ -131,7 +131,9 @@ func newStatusTestPool(t *testing.T, state int64) *static_pool.Pool {
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
-		sp.Destroy(t.Context())
+		destroyCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sp.Destroy(destroyCtx)
 		factory.cleanup()
 	})
 

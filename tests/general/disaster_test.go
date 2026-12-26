@@ -155,8 +155,8 @@ func Test_ResetWFWorker(t *testing.T) {
 
 	// Wait until RoadRunner replaces every killed worker process.
 	require.Eventually(t, func() bool {
-		current := helpers.GetWorkers(t)
-		if len(current) != 5 {
+		current, errW := helpers.TryGetWorkers(t.Context())
+		if errW != nil || len(current) != 5 {
 			return false
 		}
 		for i := range current {

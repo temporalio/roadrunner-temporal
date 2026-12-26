@@ -105,52 +105,6 @@ func Test_TLS_ClientAuthTypes(t *testing.T) {
 	}
 }
 
-func Test_TLS_CertificateReload(t *testing.T) {
-	dir := t.TempDir()
-	certFile := copyFileToDir(t, tlsClientCertPath, dir, "client.pem")
-	keyFile := copyFileToDir(t, tlsClientKeyPath, dir, "client.key")
-	caFile := copyFileToDir(t, tlsRootCAPath, dir, "ca.cert")
-
-	cfgPath := writeTLSConfig(t, fmt.Sprintf(`    key: %q
-    cert: %q
-    root_ca: %q
-    server_name: "tls-sample"`, keyFile, certFile, caFile))
-
-	s := helpers.NewTestServerTLS(t, cfgPath)
-
-	w1, err := s.Client.ExecuteWorkflow(
-		t.Context(),
-		client.StartWorkflowOptions{TaskQueue: "default"},
-		"EmptyWorkflow",
-		"before reload",
-	)
-	require.NoError(t, err)
-
-	var first int
-	require.NoError(t, w1.Get(t.Context(), &first))
-	assert.Equal(t, 42, first)
-
-	s.Stop()
-
-	// Rewrite the certificate and key files on disk and start a fresh server to verify GetClientCertificate reloads them.
-	copyFileToDir(t, tlsClientCertPath, dir, "client.pem")
-	copyFileToDir(t, tlsClientKeyPath, dir, "client.key")
-
-	s2 := helpers.NewTestServerTLS(t, cfgPath)
-
-	w2, err := s2.Client.ExecuteWorkflow(
-		t.Context(),
-		client.StartWorkflowOptions{TaskQueue: "default"},
-		"SimpleWorkflow",
-		"after reload",
-	)
-	require.NoError(t, err)
-
-	var second string
-	require.NoError(t, w2.Get(t.Context(), &second))
-	assert.Equal(t, "AFTER RELOAD", second)
-}
-
 func Test_TLS_InvalidRootCAPEM_FailsInit(t *testing.T) {
 	dir := t.TempDir()
 	badCA := filepath.Join(dir, "bad-ca.cert")
@@ -214,9 +168,11 @@ func Test_TLS_HandshakeFailures_FailServe(t *testing.T) {
 		},
 		{
 			name: "use_h2c omits client cert on mTLS server",
-			tlsBlock: fmt.Sprintf(`    root_ca: %q
+			tlsBlock: fmt.Sprintf(`    key: %q
+    cert: %q
+    root_ca: %q
     server_name: "tls-sample"
-    use_h2c: true`, absPath(t, tlsRootCAPath)),
+    use_h2c: true`, absPath(t, tlsClientKeyPath), absPath(t, tlsClientCertPath), absPath(t, tlsRootCAPath)),
 		},
 	}
 
@@ -281,20 +237,4 @@ func absPath(t *testing.T, rel string) string {
 	abs, err := filepath.Abs(rel)
 	require.NoError(t, err)
 	return abs
-}
-
-func copyFileToDir(t *testing.T, src, dir, name string) string {
-	t.Helper()
-
-	data, err := os.ReadFile(src)
-	require.NoError(t, err)
-
-	root, err := os.OpenRoot(dir)
-	require.NoError(t, err)
-	defer func() {
-		assert.NoError(t, root.Close())
-	}()
-
-	require.NoError(t, root.WriteFile(name, data, 0o600))
-	return filepath.Join(dir, name)
 }

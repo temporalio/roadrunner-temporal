@@ -22,14 +22,14 @@ import (
 	tclient "go.temporal.io/sdk/client"
 )
 
-func generateTestCertFiles(t *testing.T) (certPath, keyPath string) {
+func generateTestCertPEM(t *testing.T, serial int64) (certPEM, keyPEM []byte) {
 	t.Helper()
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
 	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
+		SerialNumber:          big.NewInt(serial),
 		Subject:               pkix.Name{CommonName: "test-temporal"},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
@@ -43,12 +43,21 @@ func generateTestCertFiles(t *testing.T) (certPath, keyPath string) {
 	keyDER, err := x509.MarshalECPrivateKey(priv)
 	require.NoError(t, err)
 
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+}
+
+func generateTestCertFiles(t *testing.T) (certPath, keyPath string) {
+	t.Helper()
+
+	certPEM, keyPEM := generateTestCertPEM(t, 1)
+
 	dir := t.TempDir()
 	certPath = filepath.Join(dir, "cert.pem")
 	keyPath = filepath.Join(dir, "key.pem")
 
-	require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
-	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600))
+	require.NoError(t, os.WriteFile(certPath, certPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyPath, keyPEM, 0o600))
 
 	return certPath, keyPath
 }
@@ -155,6 +164,47 @@ func TestInitTLS(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInitTLS_GetClientCertificateReloadsOnDisk(t *testing.T) {
+	t.Parallel()
+
+	firstCertPEM, firstKeyPEM := generateTestCertPEM(t, 101)
+	secondCertPEM, secondKeyPEM := generateTestCertPEM(t, 202)
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "client.pem")
+	keyPath := filepath.Join(dir, "client.key")
+
+	require.NoError(t, os.WriteFile(certPath, firstCertPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyPath, firstKeyPEM, 0o600))
+
+	got, err := initTLS(&Config{TLS: &TLS{Cert: certPath, Key: keyPath}})
+	require.NoError(t, err)
+	require.NotNil(t, got.GetClientCertificate)
+
+	firstCert, err := got.GetClientCertificate(nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, firstCert.Certificate)
+	firstLeaf, err := x509.ParseCertificate(firstCert.Certificate[0])
+	require.NoError(t, err)
+	assert.Equal(t, int64(101), firstLeaf.SerialNumber.Int64())
+
+	require.NoError(t, os.WriteFile(certPath, secondCertPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyPath, secondKeyPEM, 0o600))
+
+	secondCert, err := got.GetClientCertificate(nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, secondCert.Certificate)
+	secondLeaf, err := x509.ParseCertificate(secondCert.Certificate[0])
+	require.NoError(t, err)
+	assert.Equal(t, int64(202), secondLeaf.SerialNumber.Int64())
+
+	require.NoError(t, os.WriteFile(certPath, []byte("invalid-pem"), 0o600))
+	require.NoError(t, os.WriteFile(keyPath, []byte("invalid-pem"), 0o600))
+
+	_, err = got.GetClientCertificate(nil)
+	require.Error(t, err)
 }
 
 func TestConfigInitDefault_TLSAndValidation(t *testing.T) {

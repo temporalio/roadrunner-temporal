@@ -413,10 +413,18 @@ func TestResetDoesNotBlockReadersAndCancelsOnStop(t *testing.T) {
 		require.FailNow(t, "read-only callers blocked while Reset stopped workers")
 	}
 
+	stopCh := p.stopCh
+
 	stopDone := make(chan error, 1)
 	go func() {
 		stopDone <- p.Stop(t.Context())
 	}()
+
+	select {
+	case <-stopCh:
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "Stop did not close stopCh")
+	}
 
 	// Releasing the worker lets Reset observe stopCh and exit so Stop destroys the pools cleanly.
 	release()

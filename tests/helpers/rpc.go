@@ -21,30 +21,45 @@ const (
 	replay            string = "temporal.ReplayFromJSON"
 )
 
-func callRPC(t *testing.T, address, method string, in, out any) {
-	t.Helper()
-
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", address)
-	require.NoError(t, err)
+func callRPCWithError(ctx context.Context, address, method string, in, out any) error {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	if err != nil {
+		return err
+	}
 
 	c := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
 	defer func() {
 		_ = c.Close()
 	}()
 
-	require.NoError(t, c.Call(method, in, out))
+	return c.Call(method, in, out)
+}
+
+func callRPC(t *testing.T, address, method string, in, out any) {
+	t.Helper()
+	require.NoError(t, callRPCWithError(t.Context(), address, method, in, out))
+}
+
+// TryGetWorkers queries informer.Workers for the temporal plugin and returns any RPC error.
+func TryGetWorkers(ctx context.Context) ([]process.State, error) {
+	list := struct {
+		Workers []process.State `json:"workers"`
+	}{}
+
+	if err := callRPCWithError(ctx, defaultRPCAddress, "informer.Workers", "temporal", &list); err != nil {
+		return nil, err
+	}
+
+	return list.Workers, nil
 }
 
 // GetWorkers queries informer.Workers for the temporal plugin.
 func GetWorkers(t *testing.T) []process.State {
 	t.Helper()
 
-	list := struct {
-		Workers []process.State `json:"workers"`
-	}{}
-
-	callRPC(t, defaultRPCAddress, "informer.Workers", "temporal", &list)
-	return list.Workers
+	workers, err := TryGetWorkers(t.Context())
+	require.NoError(t, err)
+	return workers
 }
 
 // ResetWorkers triggers resetter.Reset for the temporal plugin.
