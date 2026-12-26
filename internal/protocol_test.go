@@ -16,12 +16,13 @@ import (
 type stubWorkflowEnvironment struct {
 	bindings.WorkflowEnvironment
 
+	now              time.Time
 	info             *workflow.Info
 	dataConverter    converter.DataConverter
 	failureConverter converter.FailureConverter
 }
 
-func (e *stubWorkflowEnvironment) Now() time.Time               { return time.Time{} }
+func (e *stubWorkflowEnvironment) Now() time.Time               { return e.now }
 func (e *stubWorkflowEnvironment) WorkflowInfo() *workflow.Info { return e.info }
 func (e *stubWorkflowEnvironment) GetDataConverter() converter.DataConverter {
 	return e.dataConverter
@@ -31,9 +32,11 @@ func (e *stubWorkflowEnvironment) GetFailureConverter() converter.FailureConvert
 }
 
 func TestLocalActivityParams_FirstAttempt(t *testing.T) {
-	env := &stubWorkflowEnvironment{}
+	now := time.Date(2026, time.December, 17, 15, 0, 0, 0, time.UTC)
+	env := &stubWorkflowEnvironment{now: now}
 	params := ExecuteLocalActivity{}.LocalActivityParams(env, nil, nil, nil)
 	require.Equal(t, int32(1), params.Attempt)
+	require.Equal(t, now, params.ScheduledTime)
 }
 
 func TestLocalActivityParams_FailureConverterDoesNotPanic(t *testing.T) {
