@@ -302,14 +302,22 @@ func (p *Plugin) startInvocation() error {
 }
 
 func (p *Plugin) stopInvocation() bool {
+	// Clear inInvocation before acquiring resetMu so an active worker stop or Reset does not restart workers.
 	p.mu.Lock()
 	p.inInvocation = false
+	stopped := p.stopped
+	p.mu.Unlock()
+
+	p.resetMu.Lock()
+	defer p.resetMu.Unlock()
+
+	p.mu.Lock()
 	var workers []worker.Worker
 	if p.temporal != nil {
 		workers = p.temporal.workers
 		p.temporal.workers = nil
 	}
-	stopped := p.stopped
+	stopped = stopped || p.stopped
 	p.mu.Unlock()
 
 	stopWorkers(workers)
@@ -341,13 +349,6 @@ func (p *Plugin) startTemporalWorkersLocked(wi []*internal.WorkerInfo) error {
 	p.temporal.workers = workers
 
 	return nil
-}
-
-// stopTemporalWorkersLocked stops all active Temporal workers concurrently.
-// The caller must hold p.mu.
-func (p *Plugin) stopTemporalWorkersLocked() {
-	stopWorkers(p.temporal.workers)
-	p.temporal.workers = nil
 }
 
 // startWorkerSlice starts each worker and stops all created workers if any start fails.

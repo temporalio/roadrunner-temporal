@@ -38,7 +38,6 @@ func (p *Plugin) initPool() (retErr error) {
 			return
 		}
 
-		p.stopTemporalWorkersLocked()
 		if p.temporal.client != nil {
 			p.temporal.client.Close()
 			p.temporal.client = nil

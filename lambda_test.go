@@ -205,7 +205,7 @@ func TestCloneWorkerInfo(t *testing.T) {
 	}
 }
 
-func TestStopTemporalWorkersLocked_Concurrent(t *testing.T) {
+func TestStopWorkers_Concurrent(t *testing.T) {
 	secondEntered := make(chan struct{})
 	firstBlocked := make(chan struct{})
 
@@ -226,19 +226,10 @@ func TestStopTemporalWorkersLocked_Concurrent(t *testing.T) {
 		},
 	}
 
-	p := &Plugin{
-		temporal: &temporal{
-			workers: []worker.Worker{w1, w2},
-		},
-	}
-
-	p.mu.Lock()
-	p.stopTemporalWorkersLocked()
-	p.mu.Unlock()
+	stopWorkers([]worker.Worker{w1, w2})
 
 	assert.Equal(t, int32(1), w1.stopped.Load())
 	assert.Equal(t, int32(1), w2.stopped.Load())
-	assert.Nil(t, p.temporal.workers)
 }
 
 func TestStartWorkerSlice(t *testing.T) {
@@ -654,7 +645,7 @@ func TestServeLambda_ReportsRuntimeAPIError(t *testing.T) {
 }
 
 func TestHandleLambdaWorkflowWorkerStop_DrainDoesNotBlockOrRestart(t *testing.T) {
-	t.Run("stopInvocation during drain does not block and prevents restart", func(t *testing.T) {
+	t.Run("stopInvocation clears invocation state, waits for drain, and prevents restart", func(t *testing.T) {
 		cfg := &Config{
 			Lambda: Lambda{
 				GracefulTimeout: 100 * time.Millisecond,
@@ -700,11 +691,16 @@ func TestHandleLambdaWorkflowWorkerStop_DrainDoesNotBlockOrRestart(t *testing.T)
 			stopInvDone <- p.stopInvocation()
 		}()
 
+		require.Eventually(t, func() bool {
+			p.mu.RLock()
+			defer p.mu.RUnlock()
+			return !p.inInvocation
+		}, stopTestTimeout, 5*time.Millisecond)
+
 		select {
 		case stopped := <-stopInvDone:
-			assert.False(t, stopped)
-		case <-time.After(stopTestTimeout):
-			require.FailNow(t, "stopInvocation blocked while handleLambdaWorkflowWorkerStop drained workers")
+			require.FailNow(t, "stopInvocation returned before active drain finished", "stopped: %v", stopped)
+		case <-time.After(50 * time.Millisecond):
 		}
 
 		release()
@@ -714,6 +710,13 @@ func TestHandleLambdaWorkflowWorkerStop_DrainDoesNotBlockOrRestart(t *testing.T)
 			require.NoError(t, err)
 		case <-time.After(stopTestTimeout):
 			require.FailNow(t, "handleLambdaWorkflowWorkerStop did not finish after drain")
+		}
+
+		select {
+		case stopped := <-stopInvDone:
+			assert.False(t, stopped)
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "stopInvocation did not finish after drain")
 		}
 
 		p.mu.RLock()
@@ -927,4 +930,91 @@ func TestStartInvocation_WaitsForActiveReset(t *testing.T) {
 	p.mu.RLock()
 	assert.True(t, p.inInvocation)
 	p.mu.RUnlock()
+}
+
+func TestReset_WaitsForStopInvocationDrain(t *testing.T) {
+	cfg := &Config{
+		Lambda: Lambda{
+			GracefulTimeout: 100 * time.Millisecond,
+			ShutdownBuffer:  200 * time.Millisecond,
+		},
+	}
+	require.NoError(t, cfg.InitDefault())
+	// Use a short pool reset timeout so an unguarded Reset completes during the drain window.
+	cfg.Activities.ResetTimeout = 50 * time.Millisecond
+
+	w := &blockingWorker{
+		stopping: make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(w.release) })
+	t.Cleanup(release)
+
+	wfP := newStatusTestPool(t, fsm.StateReady)
+	actP := newStatusTestPool(t, fsm.StateReady)
+	require.Len(t, wfP.Workers(), 1)
+	require.Len(t, actP.Workers(), 1)
+	wfPIDBefore := wfP.Workers()[0].Pid()
+	actPIDBefore := actP.Workers()[0].Pid()
+
+	p := &Plugin{
+		config:       cfg,
+		log:          slog.New(slog.DiscardHandler),
+		codec:        proto.NewCodec(slog.New(slog.DiscardHandler), converter.GetDefaultDataConverter()),
+		stopCh:       make(chan struct{}),
+		wfP:          wfP,
+		actP:         actP,
+		lambdaMode:   true,
+		inInvocation: true,
+		temporal: &temporal{
+			workers: []worker.Worker{w},
+		},
+	}
+	p.wwPID.Store(wfPIDBefore)
+
+	stopInvDone := make(chan bool, 1)
+	go func() {
+		stopInvDone <- p.stopInvocation()
+	}()
+
+	select {
+	case <-w.stopping:
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "stopInvocation did not reach worker drain")
+	}
+
+	resetDone := make(chan error, 1)
+	go func() {
+		resetDone <- p.Reset()
+	}()
+
+	select {
+	case err := <-resetDone:
+		require.FailNow(t, "Reset finished while stopInvocation drained workers", "error: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	assert.Equal(t, wfPIDBefore, p.wwPID.Load())
+	require.Len(t, wfP.Workers(), 1)
+	assert.Equal(t, wfPIDBefore, wfP.Workers()[0].Pid())
+	require.Len(t, actP.Workers(), 1)
+	assert.Equal(t, actPIDBefore, actP.Workers()[0].Pid())
+
+	release()
+
+	select {
+	case stopped := <-stopInvDone:
+		assert.False(t, stopped)
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "stopInvocation did not finish after worker release")
+	}
+
+	select {
+	case err := <-resetDone:
+		require.Error(t, err)
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "Reset did not finish after stopInvocation exited")
+	}
+
+	assert.NotEqual(t, wfPIDBefore, p.wwPID.Load())
 }
