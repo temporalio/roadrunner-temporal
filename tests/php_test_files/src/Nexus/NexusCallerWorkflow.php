@@ -21,7 +21,7 @@ class NexusCallerWorkflow
             ->withScheduleToCloseTimeout(30);
 
         if ($operation === 'echoHeader') {
-            $stub = Workflow::newUntypedNexusOperationStub($options->withService('GreetingService'));
+            $stub = Workflow::newUntypedNexusServiceStub($options->withService('GreetingService'));
             \assert($stub instanceof NexusOperationStub);
 
             return yield $stub->execute($operation, [$name], 'string', ['x-custom' => $name]);
