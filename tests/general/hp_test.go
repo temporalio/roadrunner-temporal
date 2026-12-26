@@ -6,16 +6,13 @@ import (
 	"crypto/sha512"
 	"fmt"
 	"strconv"
-	"sync"
 	"testing"
 	"tests/helpers"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/common/v1"
-
-	"github.com/fatih/color"
-	"github.com/stretchr/testify/assert"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/history/v1"
 	"go.temporal.io/api/operatorservice/v1"
@@ -24,351 +21,182 @@ import (
 	"go.temporal.io/sdk/converter"
 )
 
-func init() { //nolint:gochecknoinits
-	color.NoColor = false
-}
-
 type User struct {
 	Name  string
 	Email string
 }
 
 func Test_VerifyRegistrationProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-
-	_ = helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	_ = helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
 	activities := helpers.GetActivities(t)
 	workflows := helpers.GetWorkflows(t)
 
 	assert.Contains(t, workflows, "SimpleWorkflow")
-
 	assert.Contains(t, activities, "SimpleActivity.echo")
 	assert.Contains(t, activities, "HeartBeatActivity.doSomething")
-
 	assert.Contains(t, activities, "SimpleActivity.lower")
 
 	nexusServices := helpers.GetNexusServices(t)
 	assert.Empty(t, nexusServices)
-
-	stopCh <- struct{}{}
-	wg.Wait()
 }
 
 func Test_ExecuteSimpleWorkflow_1Proto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SimpleWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"SimpleWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "HELLO WORLD", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ExecuteSimpleWorkflowLA_1Proto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SimpleWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "HELLO WORLD", result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "HELLO WORLD", result)
+		})
+	}
 }
 
 func Test_ExecuteSimpleDTOWorkflowProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SimpleDTOWorkflow",
-		User{
-			Name:  "Antony",
-			Email: "email@world.net",
-		},
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"SimpleDTOWorkflow",
+				User{
+					Name:  "Antony",
+					Email: "email@world.net",
+				},
+			)
+			require.NoError(t, err)
 
-	var result struct{ Message string }
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "Hello Antony <email@world.net>", result.Message)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ExecuteSimpleDTOWorkflowLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SimpleDTOWorkflow",
-		User{
-			Name:  "Antony",
-			Email: "email@world.net",
-		},
-	)
-	assert.NoError(t, err)
-
-	var result struct{ Message string }
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "Hello Antony <email@world.net>", result.Message)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result struct{ Message string }
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "Hello Antony <email@world.net>", result.Message)
+		})
+	}
 }
 
 func Test_ExecuteSimpleWorkflowWithSequenceInBatchProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"WorkflowWithSequence",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"WorkflowWithSequence",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "OK", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ExecuteSimpleWorkflowWithSequenceInBatchLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"WorkflowWithSequence",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "OK", result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "OK", result)
+		})
+	}
 }
 
 func Test_MultipleWorkflowsInSingleWorkerProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SimpleWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"SimpleWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	w2, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w2, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"TimerWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "HELLO WORLD", result)
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "HELLO WORLD", result)
 
-	assert.NoError(t, w2.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_MultipleWorkflowsInSingleWorkerLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SimpleWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	w2, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "HELLO WORLD", result)
-
-	assert.NoError(t, w2.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			require.NoError(t, w2.Get(t.Context(), &result))
+			assert.Equal(t, "hello world", result)
+		})
+	}
 }
 
 func Test_ExecuteWorkflowWithParallelScopesProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ParallelScopesWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"ParallelScopesWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "HELLO WORLD|Hello World|hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ExecuteWorkflowWithParallelScopesLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ParallelScopesWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "HELLO WORLD|Hello World|hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "HELLO WORLD|Hello World|hello world", result)
+		})
+	}
 }
 
 func Test_TimerProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	start := time.Now()
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			start := time.Now()
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"TimerWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-	assert.True(t, time.Since(start).Seconds() > 1)
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "hello world", result)
+			assert.Greater(t, time.Since(start), time.Second)
 
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
-		return event.EventType == enums.EVENT_TYPE_TIMER_STARTED
-	})
-	stopCh <- struct{}{}
-	wg.Wait()
+			s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
+				return event.EventType == enums.EVENT_TYPE_TIMER_STARTED
+			})
+		})
+	}
 }
 
 func Test_TimerSummaryProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"TimerSummaryWorkflow",
 		"Hello World",
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
+	require.NoError(t, w.Get(t.Context(), &result))
 	assert.Equal(t, "hello world", result)
 
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
+	s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
 		if event.EventType != enums.EVENT_TYPE_TIMER_STARTED {
 			return false
 		}
@@ -377,236 +205,114 @@ func Test_TimerSummaryProto(t *testing.T) {
 		assert.NoError(t, converter.GetDefaultDataConverter().FromPayload(event.GetUserMetadata().GetSummary(), &summary))
 		return assert.Equal(t, "rr-timer-summary", summary)
 	})
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_TimerLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	start := time.Now()
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-	assert.True(t, time.Since(start).Seconds() > 1)
-
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
-		return event.EventType == enums.EVENT_TYPE_TIMER_STARTED
-	})
-	stopCh <- struct{}{}
-	wg.Wait()
 }
 
 func Test_SideEffectProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SideEffectWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"SideEffectWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Contains(t, result, "hello world-")
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Contains(t, result, "hello world-")
 
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
-		return event.EventType == enums.EVENT_TYPE_MARKER_RECORDED
-	})
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_SideEffectLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SideEffectWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Contains(t, result, "hello world-")
-
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
-		return event.EventType == enums.EVENT_TYPE_MARKER_RECORDED
-	})
-	stopCh <- struct{}{}
-	wg.Wait()
+			s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
+				return event.EventType == enums.EVENT_TYPE_MARKER_RECORDED
+			})
+		})
+	}
 }
 
 func Test_EmptyWorkflowProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"EmptyWorkflow",
 		"Hello World",
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	var result int
-	assert.NoError(t, w.Get(context.Background(), &result))
+	require.NoError(t, w.Get(t.Context(), &result))
 	assert.Equal(t, 42, result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_EmptyWorkflowLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"EmptyWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	var result int
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, 42, result)
-	stopCh <- struct{}{}
-	wg.Wait()
 }
 
 func Test_PromiseChainingProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ChainedWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"ChainedWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "result:hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_PromiseChainingLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ChainedWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "result:hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "result:hello world", result)
+		})
+	}
 }
 
 func Test_ActivityHeartbeatProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"SimpleHeartbeatWorkflow",
 		2,
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
-	time.Sleep(time.Second)
-
-	we, err := s.Client.DescribeWorkflowExecution(context.Background(), w.GetID(), w.GetRunID())
-	assert.NoError(t, err)
-	require.Len(t, we.PendingActivities, 1)
-	act := we.PendingActivities[0]
-	require.Len(t, act.HeartbeatDetails.Payloads, 1)
-	assert.Equal(t, `{"value":2}`, string(act.HeartbeatDetails.Payloads[0].Data))
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		we, descErr := s.Client.DescribeWorkflow(t.Context(), w.GetID(), w.GetRunID())
+		require.NoError(collect, descErr)
+		pending := we.RawResponse.GetPendingActivities()
+		require.Len(collect, pending, 1)
+		pls := pending[0].GetHeartbeatDetails().GetPayloads()
+		require.Len(collect, pls, 1)
+		assert.Equal(collect, `{"value":2}`, string(pls[0].GetData()))
+	}, 15*time.Second, 100*time.Millisecond)
 
 	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
+	require.NoError(t, w.Get(t.Context(), &result))
 	assert.Equal(t, "OK", result)
-	stopCh <- struct{}{}
-	wg.Wait()
 }
 
 func Test_ActivityResetProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"ActivityResetWorkflow",
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
-	// let the activity start and record its first heartbeat
-	time.Sleep(time.Second * 2)
+	// Wait until the activity starts and records its first heartbeat before resetting it.
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		we, descErr := s.Client.DescribeWorkflow(t.Context(), w.GetID(), w.GetRunID())
+		require.NoError(collect, descErr)
+		pending := we.RawResponse.GetPendingActivities()
+		require.Len(collect, pending, 1)
+		assert.NotNil(collect, pending[0].GetLastHeartbeatTime())
+	}, 15*time.Second, 100*time.Millisecond)
 
-	_, err = s.Client.WorkflowService().ResetActivity(context.Background(), &workflowservice.ResetActivityRequest{
+	_, err = s.Client.WorkflowService().ResetActivity(t.Context(), &workflowservice.ResetActivityRequest{
 		Namespace: "default",
 		Execution: &common.WorkflowExecution{
 			WorkflowId: w.GetID(),
@@ -619,268 +325,176 @@ func Test_ActivityResetProto(t *testing.T) {
 	require.NoError(t, err)
 
 	var result string
-	require.NoError(t, w.Get(context.Background(), &result))
+	require.NoError(t, w.Get(t.Context(), &result))
 	assert.Equal(t, `Temporal\Exception\Client\ActivityResetException`, result)
-
-	stopCh <- struct{}{}
-	wg.Wait()
 }
 
 func Test_BinaryPayloadProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	rnd := make([]byte, 2500)
+			rnd := make([]byte, 2500)
+			_, err := rand.Read(rnd)
+			require.NoError(t, err)
 
-	_, err := rand.Read(rnd)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"BinaryWorkflow",
+				rnd,
+			)
+			require.NoError(t, err)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"BinaryWorkflow",
-		rnd,
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-
-	assert.Equal(t, fmt.Sprintf("%x", sha512.Sum512(rnd)), result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_BinaryPayloadLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	rnd := make([]byte, 2500)
-
-	_, err := rand.Read(rnd)
-	assert.NoError(t, err)
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"BinaryWorkflow",
-		rnd,
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-
-	assert.Equal(t, fmt.Sprintf("%x", sha512.Sum512(rnd)), result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, fmt.Sprintf("%x", sha512.Sum512(rnd)), result)
+		})
+	}
 }
 
 func Test_ContinueAsNewProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ContinuableWorkflow",
-		1,
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"ContinuableWorkflow",
+				1,
+			)
+			require.NoError(t, err)
 
-	time.Sleep(time.Second)
+			require.EventuallyWithT(t, func(collect *assert.CollectT) {
+				we, descErr := s.Client.DescribeWorkflow(t.Context(), w.GetID(), w.GetRunID())
+				require.NoError(collect, descErr)
+				assert.Equal(collect, enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, we.Status)
+			}, 15*time.Second, 100*time.Millisecond)
 
-	we, err := s.Client.DescribeWorkflowExecution(context.Background(), w.GetID(), w.GetRunID())
-	assert.NoError(t, err)
-
-	assert.Equal(t, "ContinuedAsNew", we.WorkflowExecutionInfo.Status.String())
-
-	time.Sleep(time.Second)
-
-	// the result of the final workflow
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "OK6", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ContinueAsNewLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ContinuableWorkflow",
-		1,
-	)
-	assert.NoError(t, err)
-
-	time.Sleep(time.Second)
-
-	we, err := s.Client.DescribeWorkflowExecution(context.Background(), w.GetID(), w.GetRunID())
-	assert.NoError(t, err)
-
-	assert.Equal(t, "ContinuedAsNew", we.WorkflowExecutionInfo.Status.String())
-
-	time.Sleep(time.Second)
-
-	// the result of the final workflow
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "OK6", result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "OK6", result)
+		})
+	}
 }
 
 func Test_ActivityStubWorkflowProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ActivityStubWorkflow",
-		"hello world",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"ActivityStubWorkflow",
+				"hello world",
+			)
+			require.NoError(t, err)
 
-	// the result of the final workflow
-	var result []string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, []string{
-		"HELLO WORLD",
-		"invalid method call",
-		"UNTYPED",
-	}, result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ActivityStubWorkflowLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ActivityStubWorkflow",
-		"hello world",
-	)
-	assert.NoError(t, err)
-
-	// the result of the final workflow
-	var result []string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, []string{
-		"HELLO WORLD",
-		"invalid method call",
-		"UNTYPED",
-	}, result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result []string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, []string{
+				"HELLO WORLD",
+				"invalid method call",
+				"UNTYPED",
+			}, result)
+		})
+	}
 }
 
 func Test_ExecuteProtoWorkflowProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ProtoPayloadWorkflow",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"ProtoPayloadWorkflow",
+			)
+			require.NoError(t, err)
 
-	var result common.WorkflowExecution
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "updated", result.RunId)
-	assert.Equal(t, "workflow id", result.WorkflowId)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ExecuteProtoWorkflowLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"ProtoPayloadWorkflow",
-	)
-	assert.NoError(t, err)
-
-	var result common.WorkflowExecution
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "updated", result.RunId)
-	assert.Equal(t, "workflow id", result.WorkflowId)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result common.WorkflowExecution
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "updated", result.RunId)
+			assert.Equal(t, "workflow id", result.WorkflowId)
+		})
+	}
 }
 
 func Test_SagaWorkflowProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range regularAndLocalModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SagaWorkflow",
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"SagaWorkflow",
+			)
+			require.NoError(t, err)
+
+			var result string
+			err = w.Get(t.Context(), &result)
+			require.ErrorContains(t, err, "failed activity")
+
+			// Verify both registered saga compensation actions executed before the workflow failed.
+			outputs := collectActivityResults(t, s.Client, w, mode.local)
+			assert.Contains(t, outputs, "COMPENSATE ECHO")
+			assert.Contains(t, outputs, "compensate lower")
+		})
+	}
+}
+
+func collectActivityResults(t *testing.T, c client.Client, w client.WorkflowRun, local bool) []string {
+	t.Helper()
+
+	dc := converter.GetDefaultDataConverter()
+	iter := c.GetWorkflowHistory(
+		t.Context(),
+		w.GetID(),
+		w.GetRunID(),
+		false,
+		enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT,
 	)
-	assert.NoError(t, err)
 
-	var result string
-	assert.Error(t, w.Get(context.Background(), &result))
-	stopCh <- struct{}{}
-	wg.Wait()
+	var results []string
+	for iter.HasNext() {
+		ev, err := iter.Next()
+		require.NoError(t, err)
+
+		var pls *common.Payloads
+		if local {
+			attrs := ev.GetMarkerRecordedEventAttributes()
+			if attrs == nil || attrs.GetMarkerName() != "LocalActivity" {
+				continue
+			}
+			pls = attrs.GetDetails()["result"]
+		} else {
+			attrs := ev.GetActivityTaskCompletedEventAttributes()
+			if attrs == nil {
+				continue
+			}
+			pls = attrs.GetResult()
+		}
+
+		if len(pls.GetPayloads()) == 0 {
+			continue
+		}
+		var val string
+		if err := dc.FromPayloads(pls, &val); err == nil {
+			results = append(results, val)
+		}
+	}
+
+	return results
 }
 
 func Test_UpsertSearchAttributesWorkflowProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
-	ctx := context.Background()
-	_, err := s.Client.OperatorService().AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{
+	_, err := s.Client.OperatorService().AddSearchAttributes(t.Context(), &operatorservice.AddSearchAttributesRequest{
 		SearchAttributes: map[string]enums.IndexedValueType{
 			"attr1": enums.INDEXED_VALUE_TYPE_KEYWORD,
 			"attr2": enums.INDEXED_VALUE_TYPE_BOOL,
@@ -890,52 +504,27 @@ func Test_UpsertSearchAttributesWorkflowProto(t *testing.T) {
 	require.NoError(t, err)
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"UpsertSearchAttributesWorkflow",
 	)
 	require.NoError(t, err)
 
-	// the result of the final workflow
 	var result string
-	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Minute)
+	ctx2, cancel2 := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel2()
 	require.NoError(t, w.Get(ctx2, &result))
 	require.Equal(t, "done", result)
 
-	// Check attributes in API
-	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Minute)
+	ctx3, cancel3 := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel3()
-	we, _ := s.Client.DescribeWorkflowExecution(ctx3, w.GetID(), w.GetRunID())
-	searchAttributes := we.WorkflowExecutionInfo.GetSearchAttributes().GetIndexedFields()
+	we, err := s.Client.DescribeWorkflow(ctx3, w.GetID(), w.GetRunID())
+	require.NoError(t, err)
 
+	searchAttributes := we.RawResponse.GetWorkflowExecutionInfo().GetSearchAttributes().GetIndexedFields()
 	require.Equal(t, `"attr1-value"`, string(searchAttributes["attr1"].GetData()))
-	attr2, _ := strconv.ParseBool(string(searchAttributes["attr2"].GetData()))
+
+	attr2, err := strconv.ParseBool(string(searchAttributes["attr2"].GetData()))
+	require.NoError(t, err)
 	require.True(t, attr2)
-
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_SagaWorkflowLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SagaWorkflow",
-	)
-	assert.NoError(t, err)
-
-	var result string
-	assert.Error(t, w.Get(context.Background(), &result))
-	stopCh <- struct{}{}
-	wg.Wait()
 }

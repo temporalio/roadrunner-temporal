@@ -2,44 +2,35 @@ package tests
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
 	"tests/helpers"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 )
 
 func Test_H2CWithoutCerts(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-h2c.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-h2c.yaml")
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"HistoryLengthWorkflow")
-	assert.NoError(t, err)
+		ctx,
+		client.StartWorkflowOptions{TaskQueue: "default"},
+		"HistoryLengthWorkflow",
+	)
+	require.NoError(t, err)
 
-	time.Sleep(time.Second)
 	var result any
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	assert.NoError(t, w.Get(ctx, &result))
-
+	require.NoError(t, w.Get(ctx, &result))
 	assert.Equal(t, []any{3.0, 8.0, 8.0, 15.0}, result)
 
-	we, err := s.Client.DescribeWorkflowExecution(context.Background(), w.GetID(), w.GetRunID())
-	assert.NoError(t, err)
-
-	assert.Equal(t, "Completed", we.WorkflowExecutionInfo.Status.String())
-	stopCh <- struct{}{}
-	wg.Wait()
-	time.Sleep(time.Second)
+	we, err := s.Client.DescribeWorkflow(ctx, w.GetID(), w.GetRunID())
+	require.NoError(t, err)
+	assert.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, we.Status)
 }

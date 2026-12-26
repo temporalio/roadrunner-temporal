@@ -1,11 +1,14 @@
 package rrtemporal
 
 import (
+	"context"
+	stderr "errors"
 	"io"
+	"log/slog"
+	"net"
+	"net/http"
 	"strconv"
 	"time"
-
-	"log/slog"
 
 	"github.com/cactus/go-statsd-client/v5/statsd"
 	prom "github.com/prometheus/client_golang/prometheus"
@@ -18,12 +21,12 @@ import (
 )
 
 const (
-	namespace = "rr_temporal"
+	namespace                 = "rr_temporal"
+	prometheusShutdownTimeout = 5 * time.Second
 )
 
+// MetricsCollector returns the Prometheus collector for RoadRunner worker statistics.
 func (p *Plugin) MetricsCollector() []prom.Collector {
-	// p - implements Exporter interface (workers)
-	// other - request duration and count
 	return []prom.Collector{p.statsExporter}
 }
 
@@ -40,29 +43,72 @@ func newStatsExporter(stats api.Informer) *StatsExporter {
 	}
 }
 
+type prometheusCloser struct {
+	scopeCloser io.Closer
+	server      *http.Server
+}
+
+func (c *prometheusCloser) Close() error {
+	scopeErr := c.scopeCloser.Close()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), prometheusShutdownTimeout)
+	defer cancel()
+
+	srvErr := c.server.Shutdown(shutdownCtx)
+	if srvErr != nil {
+		_ = c.server.Close()
+	}
+
+	return stderr.Join(scopeErr, srvErr)
+}
+
 func newPrometheusScope(c prometheus.Configuration, prefix string, log *slog.Logger) (tally.Scope, io.Closer, error) {
-	reporter, err := c.NewReporter(
-		prometheus.ConfigurationOptions{
-			Registry: prom.NewRegistry(),
-			OnError: func(err error) {
-				log.Error("prometheus registry", "error", err)
-			},
+	opts := prometheus.Options{
+		Registerer: prom.NewRegistry(),
+		OnRegisterError: func(err error) {
+			log.Error("prometheus registry", "error", err)
 		},
-	)
+	}
+
+	switch c.TimerType {
+	case MetricsTypeSummary:
+		opts.DefaultTimerType = prometheus.SummaryTimerType
+	case metricsTypeHistogram:
+		opts.DefaultTimerType = prometheus.HistogramTimerType
+	}
+
+	reporter := prometheus.NewReporter(opts)
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", c.ListenAddress)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// the Prometheus sanitizer replaces - and . in metric names with _
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", reporter.HTTPHandler())
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: time.Minute,
+	}
+
+	go func() {
+		if serveErr := srv.Serve(ln); serveErr != nil && !stderr.Is(serveErr, http.ErrServerClosed) {
+			log.Error("prometheus http server", "error", serveErr)
+		}
+	}()
+
+	// The Prometheus sanitizer replaces '-' and '.' with '_'.
 	scopeOpts := tally.ScopeOptions{
 		CachedReporter:  reporter,
 		Separator:       prometheus.DefaultSeparator,
 		SanitizeOptions: &prometheus.DefaultSanitizerOpts,
 		Prefix:          prefix,
 	}
-	scope, closer := tally.NewRootScope(scopeOpts, time.Second)
+	scope, scopeCloser := tally.NewRootScope(scopeOpts, time.Second)
 
-	return scope, closer, nil
+	return scope, &prometheusCloser{scopeCloser: scopeCloser, server: srv}, nil
 }
 
 func cactusTagFormat(format StatsdTagFormat) (statsd.TagFormat, error) {
@@ -99,9 +145,9 @@ func newStatsdScope(statsdConfig *Statsd, log *slog.Logger) (tally.Scope, io.Clo
 
 	reporter := newStatsdReporter(st, statsdConfig.TagFormat, statsdConfig.TagSeparator, log)
 	scopeOpts := tally.ScopeOptions{
-		Tags:     statsdConfig.Tags,
-		Prefix:   statsdConfig.Prefix,
-		Reporter: reporter,
+		Tags:           statsdConfig.Tags,
+		Prefix:         statsdConfig.Prefix,
+		CachedReporter: reporter,
 	}
 
 	scope, closer := tally.NewRootScope(scopeOpts, time.Second)
@@ -129,7 +175,7 @@ func (m tallyMetricsHandler) Timer(name string) tclient.MetricsTimer {
 	return m.scope.Timer(name)
 }
 
-// init RR metrics
+// initMetrics initializes the configured Temporal SDK metrics handler.
 func initMetrics(cfg *Config, log *slog.Logger) (tclient.MetricsHandler, io.Closer, error) {
 	switch cfg.Metrics.Driver {
 	case driverPrometheus:
@@ -167,7 +213,6 @@ type StatsExporter struct {
 }
 
 func (s *StatsExporter) Describe(d chan<- *prom.Desc) {
-	// send description
 	d <- s.TotalWorkersDesc
 	d <- s.TotalMemoryDesc
 	d <- s.StateDesc
@@ -179,24 +224,21 @@ func (s *StatsExporter) Describe(d chan<- *prom.Desc) {
 }
 
 func (s *StatsExporter) Collect(ch chan<- prom.Metric) {
-	// get the copy of the processes
 	workerStates := s.Workers.Workers()
 
-	// cumulative RSS memory in bytes
-	var cum float64
+	var (
+		cum     float64
+		ready   float64
+		working float64
+		invalid float64
+	)
 
-	var ready float64
-	var working float64
-	var invalid float64
-
-	// collect the memory
 	for i := range workerStates {
 		cum += float64(workerStates[i].MemoryUsage)
 
 		ch <- prom.MustNewConstMetric(s.StateDesc, prom.GaugeValue, 0, workerStates[i].StatusStr, strconv.Itoa(int(workerStates[i].Pid)))
 		ch <- prom.MustNewConstMetric(s.WorkerMemoryDesc, prom.GaugeValue, float64(workerStates[i].MemoryUsage), strconv.Itoa(int(workerStates[i].Pid)))
 
-		// sync with sdk/worker/state.go
 		switch workerStates[i].Status {
 		case fsm.StateReady:
 			ready++
@@ -210,8 +252,6 @@ func (s *StatsExporter) Collect(ch chan<- prom.Metric) {
 	ch <- prom.MustNewConstMetric(s.WorkersReady, prom.GaugeValue, ready)
 	ch <- prom.MustNewConstMetric(s.WorkersWorking, prom.GaugeValue, working)
 	ch <- prom.MustNewConstMetric(s.WorkersInvalid, prom.GaugeValue, invalid)
-
-	// send the values to the prometheus
 	ch <- prom.MustNewConstMetric(s.TotalWorkersDesc, prom.GaugeValue, float64(len(workerStates)))
 	ch <- prom.MustNewConstMetric(s.TotalMemoryDesc, prom.GaugeValue, cum)
 }

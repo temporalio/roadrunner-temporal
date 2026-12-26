@@ -37,7 +37,7 @@ type mockInterceptor struct {
 func (m *mockInterceptor) Name() string                                        { return m.name }
 func (m *mockInterceptor) WorkerInterceptor() sdkinterceptor.WorkerInterceptor { return m.wi }
 
-// taggedWorkerInterceptor embeds the base and carries a tag so we can identify it.
+// taggedWorkerInterceptor embeds the base and carries a tag so tests can verify ordering.
 type taggedWorkerInterceptor struct {
 	sdkinterceptor.WorkerInterceptorBase
 	tag string
@@ -48,227 +48,200 @@ func newMock(name string) (*mockInterceptor, *taggedWorkerInterceptor) {
 	return &mockInterceptor{name: name, wi: wi}, wi
 }
 
-func TestResolveInterceptors_EmptyConfig_ReturnsAll(t *testing.T) {
-	mockA, wiA := newMock("a")
-	mockB, wiB := newMock("b")
-
-	interceptors := map[string]api.Interceptor{
-		"a": mockA,
-		"b": mockB,
-	}
-
-	result, err := ResolveInterceptors(interceptors, nil)
-	require.NoError(t, err)
-
-	// first element is always the built-in interceptor
-	assert.Len(t, result, 3)
-
-	// collect tags from non-builtin interceptors (positions 1+)
-	tags := make(map[string]bool, 2)
-	for _, wi := range result[1:] {
-		tagged, ok := wi.(*taggedWorkerInterceptor)
-		require.True(t, ok)
-		tags[tagged.tag] = true
-	}
-
-	assert.True(t, tags[wiA.tag])
-	assert.True(t, tags[wiB.tag])
-}
-
-func TestResolveInterceptors_EnabledSubset(t *testing.T) {
+func TestResolveInterceptors(t *testing.T) {
 	mockA, wiA := newMock("a")
 	mockB, wiB := newMock("b")
 	mockC, wiC := newMock("c")
+	all := map[string]api.Interceptor{"c": mockC, "a": mockA, "b": mockB}
 
-	interceptors := map[string]api.Interceptor{
-		"a": mockA,
-		"b": mockB,
-		"c": mockC,
+	cases := []struct {
+		name         string
+		interceptors map[string]api.Interceptor
+		enabledOrder []string
+		wantOrder    []sdkinterceptor.WorkerInterceptor
+		wantErr      string
+	}{
+		{
+			name:         "empty config returns all in sorted order with built-in last",
+			interceptors: all,
+			wantOrder:    []sdkinterceptor.WorkerInterceptor{wiA, wiB, wiC},
+		},
+		{
+			name:         "enabled order preserves explicit order with built-in last",
+			interceptors: all,
+			enabledOrder: []string{"c", "a", "b"},
+			wantOrder:    []sdkinterceptor.WorkerInterceptor{wiC, wiA, wiB},
+		},
+		{
+			name:         "enabled subset filters unlisted",
+			interceptors: all,
+			enabledOrder: []string{"a", "c"},
+			wantOrder:    []sdkinterceptor.WorkerInterceptor{wiA, wiC},
+		},
+		{
+			name:         "duplicate names repeat interceptor",
+			interceptors: map[string]api.Interceptor{"a": mockA},
+			enabledOrder: []string{"a", "a"},
+			wantOrder:    []sdkinterceptor.WorkerInterceptor{wiA, wiA},
+		},
+		{
+			name:         "nil map and nil config returns only built-in",
+			interceptors: nil,
+			wantOrder:    nil,
+		},
+		{
+			name:         "unknown name returns error",
+			interceptors: map[string]api.Interceptor{"a": mockA},
+			enabledOrder: []string{"a", "nonexistent"},
+			wantErr:      `"nonexistent"`,
+		},
+		{
+			name:         "nil map with config returns error",
+			interceptors: nil,
+			enabledOrder: []string{"a"},
+			wantErr:      `"a"`,
+		},
 	}
 
-	result, err := ResolveInterceptors(interceptors, []string{"c", "a", "b"})
-	require.NoError(t, err)
-	require.Len(t, result, 4) // built-in + 3
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 10 {
+				result, err := ResolveInterceptors(tc.interceptors, tc.enabledOrder)
+				if tc.wantErr != "" {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), tc.wantErr)
+					return
+				}
 
-	// verify exact order after the built-in
-	assert.Equal(t, wiC, result[1])
-	assert.Equal(t, wiA, result[2])
-	assert.Equal(t, wiB, result[3])
-}
-
-func TestResolveInterceptors_EnabledSubset_FiltersUnlisted(t *testing.T) {
-	mockA, wiA := newMock("a")
-	mockB, _ := newMock("b")
-	mockC, wiC := newMock("c")
-
-	interceptors := map[string]api.Interceptor{
-		"a": mockA,
-		"b": mockB,
-		"c": mockC,
+				require.NoError(t, err)
+				require.Len(t, result, len(tc.wantOrder)+1)
+				for i, want := range tc.wantOrder {
+					assert.Equal(t, want, result[i])
+				}
+				_, isBuiltin := result[len(result)-1].(*workerInterceptor)
+				assert.True(t, isBuiltin, "built-in workerInterceptor must be last")
+			}
+		})
 	}
-
-	// register a, b, c — enable only a, c → only a, c returned
-	result, err := ResolveInterceptors(interceptors, []string{"a", "c"})
-	require.NoError(t, err)
-	require.Len(t, result, 3) // built-in + 2
-
-	assert.Equal(t, wiA, result[1])
-	assert.Equal(t, wiC, result[2])
 }
 
-func TestResolveInterceptors_UnknownName_ReturnsError(t *testing.T) {
-	mockA, _ := newMock("a")
-
-	interceptors := map[string]api.Interceptor{
-		"a": mockA,
-	}
-
-	_, err := ResolveInterceptors(interceptors, []string{"a", "nonexistent"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `"nonexistent"`)
-}
-
-func TestResolveInterceptors_NilMap_NilConfig(t *testing.T) {
-	result, err := ResolveInterceptors(nil, nil)
-	require.NoError(t, err)
-
-	// only the built-in interceptor
-	assert.Len(t, result, 1)
-}
-
-func TestResolveInterceptors_NilMap_WithConfig(t *testing.T) {
-	_, err := ResolveInterceptors(nil, []string{"a"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `"a"`)
-}
-
-func TestResolveInterceptors_DuplicateNames(t *testing.T) {
-	mockA, _ := newMock("a")
-
-	interceptors := map[string]api.Interceptor{
-		"a": mockA,
-	}
-
-	result, err := ResolveInterceptors(interceptors, []string{"a", "a"})
-	require.NoError(t, err)
-
-	// built-in + 2 copies of "a"
-	assert.Len(t, result, 3)
-}
-
-func TestResolveDataConverters_EmptyConfig_ReturnsAll(t *testing.T) {
-	dcA := &mockPayloadConverter{encoding: "encoding/a"}
-	dcB := &mockPayloadConverter{encoding: "encoding/b"}
-
-	converters := map[string]converter.PayloadConverter{
-		"encoding/a": dcA,
-		"encoding/b": dcB,
-	}
-
-	result, err := ResolveDataConverters(converters, nil)
-	require.NoError(t, err)
-	assert.Len(t, result, 2)
-
-	encodings := make(map[string]bool, 2)
-	for _, dc := range result {
-		encodings[dc.Encoding()] = true
-	}
-	assert.True(t, encodings["encoding/a"])
-	assert.True(t, encodings["encoding/b"])
-}
-
-func TestResolveDataConverters_EnabledSubset(t *testing.T) {
+func TestResolveDataConverters(t *testing.T) {
 	dcA := &mockPayloadConverter{encoding: "encoding/a"}
 	dcB := &mockPayloadConverter{encoding: "encoding/b"}
 	dcC := &mockPayloadConverter{encoding: "encoding/c"}
-
-	converters := map[string]converter.PayloadConverter{
+	all := map[string]converter.PayloadConverter{
+		"encoding/c": dcC,
 		"encoding/a": dcA,
 		"encoding/b": dcB,
-		"encoding/c": dcC,
 	}
 
-	result, err := ResolveDataConverters(converters, []string{"encoding/c", "encoding/a", "encoding/b"})
-	require.NoError(t, err)
-	require.Len(t, result, 3)
-
-	assert.Equal(t, dcC, result[0])
-	assert.Equal(t, dcA, result[1])
-	assert.Equal(t, dcB, result[2])
-}
-
-func TestResolveDataConverters_EnabledSubset_FiltersUnlisted(t *testing.T) {
-	dcA := &mockPayloadConverter{encoding: "encoding/a"}
-	dcB := &mockPayloadConverter{encoding: "encoding/b"}
-	dcC := &mockPayloadConverter{encoding: "encoding/c"}
-
-	converters := map[string]converter.PayloadConverter{
-		"encoding/a": dcA,
-		"encoding/b": dcB,
-		"encoding/c": dcC,
+	cases := []struct {
+		name         string
+		converters   map[string]converter.PayloadConverter
+		enabledOrder []string
+		want         []converter.PayloadConverter
+		wantErr      string
+	}{
+		{
+			name:       "empty config returns all in sorted encoding order",
+			converters: all,
+			want:       []converter.PayloadConverter{dcA, dcB, dcC},
+		},
+		{
+			name:         "enabled order preserves explicit order",
+			converters:   all,
+			enabledOrder: []string{"encoding/c", "encoding/a", "encoding/b"},
+			want:         []converter.PayloadConverter{dcC, dcA, dcB},
+		},
+		{
+			name:         "enabled subset filters unlisted",
+			converters:   all,
+			enabledOrder: []string{"encoding/a", "encoding/c"},
+			want:         []converter.PayloadConverter{dcA, dcC},
+		},
+		{
+			name:         "duplicate encodings repeat converter",
+			converters:   map[string]converter.PayloadConverter{"encoding/a": dcA},
+			enabledOrder: []string{"encoding/a", "encoding/a"},
+			want:         []converter.PayloadConverter{dcA, dcA},
+		},
+		{
+			name:       "nil map and nil config returns nil",
+			converters: nil,
+			want:       nil,
+		},
+		{
+			name:         "unknown encoding returns error",
+			converters:   map[string]converter.PayloadConverter{"encoding/a": dcA},
+			enabledOrder: []string{"encoding/a", "encoding/nonexistent"},
+			wantErr:      `"encoding/nonexistent"`,
+		},
+		{
+			name:         "nil map with config returns error",
+			converters:   nil,
+			enabledOrder: []string{"encoding/a"},
+			wantErr:      `"encoding/a"`,
+		},
 	}
 
-	// register a, b, c — enable only a, c → only a, c returned
-	result, err := ResolveDataConverters(converters, []string{"encoding/a", "encoding/c"})
-	require.NoError(t, err)
-	require.Len(t, result, 2)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 10 {
+				result, err := ResolveDataConverters(tc.converters, tc.enabledOrder)
+				if tc.wantErr != "" {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), tc.wantErr)
+					return
+				}
 
-	assert.Equal(t, dcA, result[0])
-	assert.Equal(t, dcC, result[1])
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, result)
+			}
+		})
+	}
 }
 
-func TestResolveDataConverters_UnknownEncoding_ReturnsError(t *testing.T) {
-	dcA := &mockPayloadConverter{encoding: "encoding/a"}
-
-	converters := map[string]converter.PayloadConverter{
-		"encoding/a": dcA,
+func TestRegisterWorkflow(t *testing.T) {
+	cases := []struct {
+		name      string
+		fn        func()
+		wantParts []string
+	}{
+		{
+			name: "no panic succeeds",
+			fn:   func() {},
+		},
+		{
+			name:      "versioning panic returns friendly hint",
+			fn:        func() { panic("workflow type does not have a versioning behavior") },
+			wantParts: []string{"Foo", "my-task-queue", "versioning behavior"},
+		},
+		{
+			name:      "other string panic keeps cause",
+			fn:        func() { panic("boom") },
+			wantParts: []string{"Foo", "boom"},
+		},
+		{
+			name:      "non-string panic keeps value",
+			fn:        func() { panic(42) },
+			wantParts: []string{"42"},
+		},
 	}
 
-	_, err := ResolveDataConverters(converters, []string{"encoding/a", "encoding/nonexistent"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `"encoding/nonexistent"`)
-}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := registerWorkflow(tc.fn, "Foo", "my-task-queue")
+			if len(tc.wantParts) == 0 {
+				require.NoError(t, err)
+				return
+			}
 
-func TestResolveDataConverters_NilMap_NilConfig(t *testing.T) {
-	result, err := ResolveDataConverters(nil, nil)
-	require.NoError(t, err)
-	assert.Nil(t, result)
-}
-
-func TestResolveDataConverters_NilMap_WithConfig(t *testing.T) {
-	_, err := ResolveDataConverters(nil, []string{"encoding/a"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `"encoding/a"`)
-}
-
-func TestRegisterWorkflow_NoPanic_OK(t *testing.T) {
-	require.NoError(t, registerWorkflow(func() {}, "Foo", "my-task-queue"))
-}
-
-func TestRegisterWorkflow_VersioningPanic_FriendlyError(t *testing.T) {
-	err := registerWorkflow(func() {
-		panic("workflow type does not have a versioning behavior")
-	}, "Foo", "my-task-queue")
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "Foo", "should name the offending workflow")
-	assert.Contains(t, err.Error(), "my-task-queue", "should name the task queue")
-	assert.Contains(t, err.Error(), "versioning behavior")
-}
-
-func TestRegisterWorkflow_OtherStringPanic_GenericErrorKeepsCause(t *testing.T) {
-	err := registerWorkflow(func() { panic("boom") }, "Foo", "my-task-queue")
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "Foo")
-	assert.Contains(t, err.Error(), "boom", "should preserve the original panic value")
-}
-
-func TestRegisterWorkflow_NonStringPanic_Handled(t *testing.T) {
-	err := registerWorkflow(func() { panic(42) }, "Foo", "my-task-queue")
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "42", "should preserve a non-string panic value")
+			require.Error(t, err)
+			for _, part := range tc.wantParts {
+				assert.Contains(t, err.Error(), part)
+			}
+		})
+	}
 }
 
 func TestCreateNexusService_InvalidOperations(t *testing.T) {
@@ -302,46 +275,82 @@ func TestCreateNexusService_InvalidOperations(t *testing.T) {
 	}
 }
 
-func TestTemporalWorkers_DuplicateNexusService_ReturnsError(t *testing.T) {
+func TestTemporalWorkers_RegistrationErrors(t *testing.T) {
+	cases := []struct {
+		name      string
+		workers   []*internal.WorkerInfo
+		wantParts []string
+	}{
+		{
+			name: "duplicate nexus service",
+			workers: []*internal.WorkerInfo{{
+				TaskQueue: "nexus-tq",
+				NexusServices: []internal.NexusServiceInfo{
+					{Name: "billing", Operations: []string{"charge"}},
+					{Name: "billing", Operations: []string{"refund"}},
+				},
+			}},
+			wantParts: []string{"billing", "nexus-tq"},
+		},
+		{
+			name: "multiple dynamic workflows",
+			workers: []*internal.WorkerInfo{{
+				TaskQueue: "default",
+				Workflows: []internal.WorkflowInfo{
+					{Name: "DynamicOne", Dynamic: true},
+					{Name: "DynamicTwo", Dynamic: true},
+				},
+			}},
+			wantParts: []string{"multiple dynamic workflows", "default"},
+		},
+		{
+			name: "duplicate activity name",
+			workers: []*internal.WorkerInfo{{
+				TaskQueue: "act-tq",
+				Activities: []internal.ActivityInfo{
+					{Name: "DuplicateAct"},
+					{Name: "DuplicateAct"},
+				},
+			}},
+			wantParts: []string{"DuplicateAct", "act-tq"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			temporalClient, err := client.NewLazyClient(client.Options{})
+			require.NoError(t, err)
+			t.Cleanup(temporalClient.Close)
+
+			log := slog.New(slog.DiscardHandler)
+			actDef := NewActivityDefinition(nil, nil, log, false)
+			nexusHandler := NewNexusHandler(nil, nil, log, "default")
+
+			_, err = TemporalWorkers(nil, actDef, nexusHandler, tc.workers, log, temporalClient, nil, nil)
+			require.Error(t, err)
+			for _, part := range tc.wantParts {
+				assert.Contains(t, err.Error(), part)
+			}
+		})
+	}
+}
+
+func TestTemporalWorkers_DoesNotMutateWorkerInfo(t *testing.T) {
 	temporalClient, err := client.NewLazyClient(client.Options{})
 	require.NoError(t, err)
 	t.Cleanup(temporalClient.Close)
 
 	log := slog.New(slog.DiscardHandler)
-	actDef := NewActivityDefinition(nil, nil, log, false)
-	nexusHandler := NewNexusHandler(nil, nil, log, "default")
+	actDef := NewActivityDefinition(nil, nil, log, true)
+	orig := &internal.WorkerInfo{}
 
-	workers := []*internal.WorkerInfo{{
-		TaskQueue: "nexus-tq",
-		NexusServices: []internal.NexusServiceInfo{
-			{Name: "billing", Operations: []string{"charge"}},
-			{Name: "billing", Operations: []string{"refund"}},
-		},
-	}}
-
-	_, err = TemporalWorkers(nil, actDef, nexusHandler, workers, log, temporalClient, nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "billing")
-	assert.Contains(t, err.Error(), "nexus-tq")
-}
-
-func TestTemporalWorkers_MultipleDynamicWorkflows_ReturnsError(t *testing.T) {
-	temporalClient, err := client.NewLazyClient(client.Options{})
+	_, err = TemporalWorkers(nil, actDef, nil, []*internal.WorkerInfo{orig}, log, temporalClient, nil, nil)
 	require.NoError(t, err)
-	t.Cleanup(temporalClient.Close)
 
-	workers := []*internal.WorkerInfo{{
-		TaskQueue: "default",
-		Workflows: []internal.WorkflowInfo{
-			{Name: "DynamicOne", Dynamic: true},
-			{Name: "DynamicTwo", Dynamic: true},
-		},
-	}}
-
-	_, err = TemporalWorkers(nil, nil, nil, workers, slog.New(slog.DiscardHandler), temporalClient, nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "multiple dynamic workflows")
-	assert.Contains(t, err.Error(), "default")
+	assert.Empty(t, orig.TaskQueue, "TemporalWorkers must not mutate WorkerInfo.TaskQueue")
+	assert.Empty(t, orig.Options.Identity, "TemporalWorkers must not mutate WorkerInfo.Options.Identity")
+	assert.Empty(t, orig.Options.Interceptors, "TemporalWorkers must not mutate WorkerInfo.Options.Interceptors")
+	assert.Nil(t, orig.Options.SysInfoProvider, "TemporalWorkers must not mutate WorkerInfo.Options.SysInfoProvider")
 }
 
 func TestTemporalWorkers_DynamicWorkflowVersioning(t *testing.T) {
@@ -470,16 +479,4 @@ func TestTemporalWorkers_DynamicWorkflowVersioning(t *testing.T) {
 			assert.Equal(t, tc.wantBehavior, runtimeOpts.VersioningBehavior)
 		})
 	}
-}
-
-func TestResolveDataConverters_DuplicateEncodings(t *testing.T) {
-	dcA := &mockPayloadConverter{encoding: "encoding/a"}
-
-	converters := map[string]converter.PayloadConverter{
-		"encoding/a": dcA,
-	}
-
-	result, err := ResolveDataConverters(converters, []string{"encoding/a", "encoding/a"})
-	require.NoError(t, err)
-	assert.Len(t, result, 2)
 }

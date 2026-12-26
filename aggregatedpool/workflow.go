@@ -3,12 +3,12 @@ package aggregatedpool
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"slices"
 	"sync/atomic"
 	"time"
+	"uuid"
 
-	"log/slog"
-
-	"github.com/google/uuid"
 	"github.com/temporalio/roadrunner-temporal/v6/api"
 	"github.com/temporalio/roadrunner-temporal/v6/canceller"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
@@ -17,66 +17,62 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	temporalClient "go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	bindings "go.temporal.io/sdk/internalbindings"
+	"go.temporal.io/sdk/temporal"
 )
 
-// implements WorkflowDefinition interface
-// keep in sync with the temporal.io/sdk-go/internal/internal_worker_base.go:111
-/*
-	// WorkflowDefinition wraps the code that can execute a workflow.
-	WorkflowDefinition interface {
-		Execute(env WorkflowEnvironment, header *commonpb.Header, input *commonpb.Payloads)
-		OnWorkflowTaskStarted(deadlockDetectionTimeout time.Duration)
-		StackTrace() string
-		Close()
-	}
-*/
+const destroyWorkflowTimeout = 10 * time.Second
 
+// LaFn executes a local activity on the worker pool.
 type LaFn func(ctx context.Context, hdr *commonpb.Header, args *commonpb.Payloads) (*commonpb.Payloads, error)
 
-// seqID is global sequence ID
-var seqID uint64 //nolint:gochecknoglobals
+// seqID is the shared command sequence ID across workflow instances.
+var seqID atomic.Uint64 //nolint:gochecknoglobals // shared command sequence ID across workflow instances
 
 func seq() uint64 {
-	return atomic.AddUint64(&seqID, 1)
+	return seqID.Add(1)
 }
 
+// Workflow implements bindings.WorkflowDefinition and bindings.WorkflowDefinitionFactory.
 type Workflow struct {
 	codec api.Codec
 	pool  api.Pool
 	rrID  string
 
-	// LocalActivityFn
+	// la executes local activities through the activity pool.
 	la LaFn
 
-	env          bindings.WorkflowEnvironment
-	header       *commonpb.Header
-	mq           *queue.MessageQueue
-	ids          *registry.IDRegistry
-	seqID        uint64
-	pipeline     []*internal.Message
-	updatesQueue map[string]struct{}
-	callbacks    []func()
-	canceller    *canceller.Canceller
-	inLoop       uint32
+	env              bindings.WorkflowEnvironment
+	header           *commonpb.Header
+	mq               *queue.MessageQueue
+	ids              *registry.IDRegistry
+	seqID            atomic.Uint64
+	pipeline         []*internal.Message
+	callbacks        []func()
+	canceller        *canceller.Canceller
+	inLoop           atomic.Bool
+	completed        bool
+	completedPayload *commonpb.Payloads
 	// pendingFlush is true when an inline callback queues a response during dispatch.
 	pendingFlush bool
 
-	// updates
+	// Update callbacks keyed by update ID.
 	updateCompleteCb map[string]func(res *internal.Message)
 	updateValidateCb map[string]func(res *internal.Message)
 
 	// nexusStarted maps an ExecuteNexusOperation message ID to its start token or error.
 	nexusStarted *registry.NexusStartedRegistry
+	// nexusAbandonOps tracks in-flight Nexus operations configured with CancellationTypeAbandon.
+	nexusAbandonOps map[uint64]struct{}
 
 	log *slog.Logger
 	mh  temporalClient.MetricsHandler
 }
 
-// NewWorkflowDefinition ... WorkflowDefinition Constructor
+// NewWorkflowDefinition creates a WorkflowDefinitionFactory prototype.
 func NewWorkflowDefinition(codec api.Codec, la LaFn, pool api.Pool, log *slog.Logger) *Workflow {
 	return &Workflow{
-		rrID:  uuid.NewString(),
 		log:   log,
 		la:    la,
 		codec: codec,
@@ -84,37 +80,33 @@ func NewWorkflowDefinition(codec api.Codec, la LaFn, pool api.Pool, log *slog.Lo
 	}
 }
 
-// NewWorkflowDefinition ... Workflow should match the WorkflowDefinitionFactory interface (sdk-go/internal/internal_worker.go:463, RegisterWorkflowWithOptions func)
-// DO NOT USE THIS FUNCTION DIRECTLY!!!!
-// This function called after the constructor above, it is safe to assign fields like that
+// NewWorkflowDefinition implements bindings.WorkflowDefinitionFactory.
+// The Temporal SDK calls this method per workflow execution to allocate isolated state.
 func (wp *Workflow) NewWorkflowDefinition() bindings.WorkflowDefinition {
 	return &Workflow{
-		rrID: uuid.NewString(),
-		// LocalActivity
-		la: wp.la,
-		// updates logic
+		rrID:             uuid.New().String(),
+		la:               wp.la,
 		updateCompleteCb: make(map[string]func(res *internal.Message)),
 		updateValidateCb: make(map[string]func(res *internal.Message)),
-		updatesQueue:     map[string]struct{}{},
 		nexusStarted:     new(registry.NexusStartedRegistry),
-		// -- updates
-		pool:  wp.pool,
-		codec: wp.codec,
-		log:   wp.log,
+		nexusAbandonOps:  make(map[uint64]struct{}),
+		pool:             wp.pool,
+		codec:            wp.codec,
+		log:              wp.log,
 	}
 }
 
-// Execute implementation must be asynchronous.
+// Execute starts the workflow asynchronously by queueing StartWorkflow.
 func (wp *Workflow) Execute(env bindings.WorkflowEnvironment, header *commonpb.Header, input *commonpb.Payloads) {
 	wp.log.Debug("workflow execute", "runID", env.WorkflowInfo().WorkflowExecution.RunID, "workflow info", env.WorkflowInfo())
 
 	wp.mh = env.GetMetricsHandler()
 	wp.env = env
 	wp.header = header
-	wp.seqID = 0
+	wp.seqID.Store(0)
+	wp.completed = false
+	wp.completedPayload = nil
 	wp.canceller = new(canceller.Canceller)
-
-	// sequenceID shared for all pool workflows
 	wp.mq = queue.NewMessageQueue(seq)
 	wp.ids = new(registry.IDRegistry)
 
@@ -123,164 +115,130 @@ func (wp *Workflow) Execute(env bindings.WorkflowEnvironment, header *commonpb.H
 	env.RegisterQueryHandler(wp.handleQuery)
 	env.RegisterUpdateHandler(wp.handleUpdate)
 
-	// check if we have some TSA
-	tsa := env.TypedSearchAttributes()
-	// start workflow command
 	stwfcmd := internal.StartWorkflow{
-		Info: env.WorkflowInfo(),
+		Info:             env.WorkflowInfo(),
+		SearchAttributes: wp.extractTypedSearchAttributes(env),
 	}
 
-	// search attributes types are:
-	/*
-		INDEXED_VALUE_TYPE_TEXT         IndexedValueType = 1
-		INDEXED_VALUE_TYPE_KEYWORD      IndexedValueType = 2
-		INDEXED_VALUE_TYPE_INT          IndexedValueType = 3
-		INDEXED_VALUE_TYPE_DOUBLE       IndexedValueType = 4
-		INDEXED_VALUE_TYPE_BOOL         IndexedValueType = 5
-		INDEXED_VALUE_TYPE_DATETIME     IndexedValueType = 6
-		INDEXED_VALUE_TYPE_KEYWORD_LIST IndexedValueType = 7
-
-	*/
-	// only process if there're values, obviously
-	if tsa.Size() > 0 {
-		untuped := tsa.GetUntypedValues()
-		tsaParsed := make(map[string]*internal.TypedSearchAttribute, tsa.Size())
-		for k, v := range untuped {
-			vt := k.GetValueType()
-			switch vt {
-			// just for the linters, should be never reached
-			case enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED:
-				continue
-			case enumspb.INDEXED_VALUE_TYPE_TEXT:
-				str, ok := v.(string)
-				if !ok {
-					wp.log.Warn("typed search attribute found, but it is not a string", "key", k.GetName())
-					continue
-				}
-				tsaParsed[k.GetName()] = &internal.TypedSearchAttribute{
-					Type:  internal.StringType,
-					Value: str,
-				}
-			case enumspb.INDEXED_VALUE_TYPE_KEYWORD:
-				str, ok := v.(string)
-				if !ok {
-					wp.log.Warn("typed search attribute found, but it is not a string[keyword]", "key", k.GetName())
-					continue
-				}
-				tsaParsed[k.GetName()] = &internal.TypedSearchAttribute{
-					Type:  internal.KeywordType,
-					Value: str,
-				}
-			case enumspb.INDEXED_VALUE_TYPE_INT:
-				i, ok := v.(int64)
-				if !ok {
-					wp.log.Warn("typed search attribute found, but it is not an int", "key", k.GetName())
-					continue
-				}
-				tsaParsed[k.GetName()] = &internal.TypedSearchAttribute{
-					Type:  internal.IntType,
-					Value: i,
-				}
-			case enumspb.INDEXED_VALUE_TYPE_DOUBLE:
-				str, ok := v.(float64)
-				if !ok {
-					wp.log.Warn("typed search attribute found, but it is not a float64", "key", k.GetName())
-					continue
-				}
-				tsaParsed[k.GetName()] = &internal.TypedSearchAttribute{
-					Type:  internal.FloatType,
-					Value: str,
-				}
-			case enumspb.INDEXED_VALUE_TYPE_BOOL:
-				str, ok := v.(bool)
-				if !ok {
-					wp.log.Warn("typed search attribute found, but it is not a bool", "key", k.GetName())
-					continue
-				}
-				tsaParsed[k.GetName()] = &internal.TypedSearchAttribute{
-					Type:  internal.BoolType,
-					Value: str,
-				}
-			case enumspb.INDEXED_VALUE_TYPE_DATETIME:
-				str, ok := v.(time.Time)
-				if !ok {
-					wp.log.Warn("typed search attribute found, but it is not a datetime", "key", k.GetName())
-					continue
-				}
-				tsaParsed[k.GetName()] = &internal.TypedSearchAttribute{
-					Type:  internal.DatetimeType,
-					Value: str.Format(time.RFC3339),
-				}
-			case enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST:
-				str, ok := v.([]string)
-				if !ok {
-					wp.log.Warn("typed search attribute found, but it is not a []string", "key", k.GetName())
-					continue
-				}
-				tsaParsed[k.GetName()] = &internal.TypedSearchAttribute{
-					Type:  internal.KeywordListType,
-					Value: str,
-				}
-			}
+	if lastCompletion := bindings.GetLastCompletionResult(env); lastCompletion != nil && len(lastCompletion.Payloads) != 0 {
+		// Copy payloads into a new wrapper so repeated replays do not mutate the history event input.
+		input = &commonpb.Payloads{
+			Payloads: slices.Concat(input.GetPayloads(), lastCompletion.Payloads),
 		}
-
-		// set typed search attributes
-		stwfcmd.SearchAttributes = tsaParsed
-	}
-
-	var lastCompletion = bindings.GetLastCompletionResult(env)
-	if lastCompletion != nil && len(lastCompletion.Payloads) != 0 {
-		if input == nil {
-			input = &commonpb.Payloads{Payloads: []*commonpb.Payload{}}
-		}
-
-		input.Payloads = append(input.Payloads, lastCompletion.Payloads...)
 		stwfcmd.LastCompletion = len(lastCompletion.Payloads)
 	}
 
-	wp.mq.PushCommand(
-		stwfcmd,
-		input,
-		wp.header,
-		wp.getWorkflowWorkerPid(),
-	)
+	wp.mq.PushCommand(stwfcmd, input, wp.header, 0)
 }
 
-// OnWorkflowTaskStarted is called for each non-timed out startWorkflowTask event.
-// Executed after all history events since the previous commands are applied to WorkflowDefinition
-// Application level code must be executed from this function only.
-// Execute call as well as callbacks called from WorkflowEnvironment functions can only schedule callbacks
-// which can be executed from OnWorkflowTaskStarted().
-// FROM THE TEMPORAL DESCRIPTION
+func (wp *Workflow) extractTypedSearchAttributes(env bindings.WorkflowEnvironment) map[string]*internal.TypedSearchAttribute {
+	tsa := env.TypedSearchAttributes()
+	if tsa.Size() == 0 {
+		return nil
+	}
+
+	untyped := tsa.GetUntypedValues()
+	parsed := make(map[string]*internal.TypedSearchAttribute, tsa.Size())
+	for k, v := range untyped {
+		switch k.GetValueType() {
+		case enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED:
+			continue
+		case enumspb.INDEXED_VALUE_TYPE_TEXT:
+			s, ok := v.(string)
+			if !ok {
+				wp.log.Warn("typed search attribute found, but it is not a string", "key", k.GetName())
+				continue
+			}
+			parsed[k.GetName()] = &internal.TypedSearchAttribute{
+				Type:  internal.StringType,
+				Value: s,
+			}
+		case enumspb.INDEXED_VALUE_TYPE_KEYWORD:
+			s, ok := v.(string)
+			if !ok {
+				wp.log.Warn("typed search attribute found, but it is not a string[keyword]", "key", k.GetName())
+				continue
+			}
+			parsed[k.GetName()] = &internal.TypedSearchAttribute{
+				Type:  internal.KeywordType,
+				Value: s,
+			}
+		case enumspb.INDEXED_VALUE_TYPE_INT:
+			i, ok := v.(int64)
+			if !ok {
+				wp.log.Warn("typed search attribute found, but it is not an int", "key", k.GetName())
+				continue
+			}
+			parsed[k.GetName()] = &internal.TypedSearchAttribute{
+				Type:  internal.IntType,
+				Value: i,
+			}
+		case enumspb.INDEXED_VALUE_TYPE_DOUBLE:
+			f, ok := v.(float64)
+			if !ok {
+				wp.log.Warn("typed search attribute found, but it is not a float64", "key", k.GetName())
+				continue
+			}
+			parsed[k.GetName()] = &internal.TypedSearchAttribute{
+				Type:  internal.FloatType,
+				Value: f,
+			}
+		case enumspb.INDEXED_VALUE_TYPE_BOOL:
+			b, ok := v.(bool)
+			if !ok {
+				wp.log.Warn("typed search attribute found, but it is not a bool", "key", k.GetName())
+				continue
+			}
+			parsed[k.GetName()] = &internal.TypedSearchAttribute{
+				Type:  internal.BoolType,
+				Value: b,
+			}
+		case enumspb.INDEXED_VALUE_TYPE_DATETIME:
+			tm, ok := v.(time.Time)
+			if !ok {
+				wp.log.Warn("typed search attribute found, but it is not a datetime", "key", k.GetName())
+				continue
+			}
+			parsed[k.GetName()] = &internal.TypedSearchAttribute{
+				Type:  internal.DatetimeType,
+				Value: tm.Format(time.RFC3339),
+			}
+		case enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST:
+			list, ok := v.([]string)
+			if !ok {
+				wp.log.Warn("typed search attribute found, but it is not a []string", "key", k.GetName())
+				continue
+			}
+			parsed[k.GetName()] = &internal.TypedSearchAttribute{
+				Type:  internal.KeywordListType,
+				Value: list,
+			}
+		}
+	}
+
+	return parsed
+}
+
+// OnWorkflowTaskStarted runs queued callbacks, flushes commands to PHP, and drains returned commands.
 func (wp *Workflow) OnWorkflowTaskStarted(t time.Duration) {
-	atomic.StoreUint32(&wp.inLoop, 1)
-	defer func() {
-		atomic.StoreUint32(&wp.inLoop, 0)
-	}()
+	wp.inLoop.Store(true)
+	defer wp.inLoop.Store(false)
 
 	wp.log.Debug("workflow task started", "time", t)
 
-	// do not copy
+	// Keep an index loop because callbacks such as retryLocalActivity can append during iteration.
 	for i := 0; i < len(wp.callbacks); i++ {
 		wp.callbacks[i]()
 	}
-
+	clear(wp.callbacks)
 	wp.callbacks = nil
 
-	// handle updates
-	for k := range wp.updatesQueue {
-		wp.env.HandleQueuedUpdates(k)
-	}
-	clear(wp.updatesQueue)
-
-	// at first, we should flush our queue with command, e.g.: startWorkflow
-	err := wp.flushQueue()
-	if err != nil {
+	if err := wp.flushQueue(); err != nil {
 		panic(err)
 	}
 
-	err = wp.drainPipeline()
-	if err != nil {
+	if err := wp.drainPipeline(); err != nil {
+		clear(wp.pipeline)
 		wp.pipeline = nil
 		panic(err)
 	}
@@ -289,7 +247,7 @@ func (wp *Workflow) OnWorkflowTaskStarted(t time.Duration) {
 // deliverInline reports whether the workflow loop is active and can queue a response immediately.
 // It sets pendingFlush so drainPipeline flushes the queued response after the current batch finishes.
 func (wp *Workflow) deliverInline() bool {
-	if atomic.LoadUint32(&wp.inLoop) != 1 {
+	if !wp.inLoop.Load() {
 		return false
 	}
 
@@ -303,6 +261,7 @@ func (wp *Workflow) drainPipeline() error {
 	for {
 		for len(wp.pipeline) > 0 {
 			msg := wp.pipeline[0]
+			wp.pipeline[0] = nil
 			wp.pipeline = wp.pipeline[1:]
 
 			if !msg.IsCommand() {
@@ -313,11 +272,20 @@ func (wp *Workflow) drainPipeline() error {
 				return fmt.Errorf("undefined response: %s", msg.Command.(*internal.UndefinedResponse).Message)
 			}
 
-			err := wp.handleMessage(msg)
-			if err != nil {
+			if err := wp.handleMessage(msg); err != nil {
 				return err
 			}
+
+			if wp.completed {
+				clear(wp.pipeline)
+				wp.pipeline = nil
+				wp.pendingFlush = false
+				return nil
+			}
 		}
+
+		// Release the backing array when drained so cached workflows do not retain message memory.
+		wp.pipeline = nil
 
 		if !wp.pendingFlush {
 			return nil
@@ -325,52 +293,81 @@ func (wp *Workflow) drainPipeline() error {
 
 		wp.pendingFlush = false
 
-		err := wp.flushQueue()
-		if err != nil {
+		if err := wp.flushQueue(); err != nil {
 			return err
 		}
 	}
 }
 
-// StackTrace of all coroutines owned by the Dispatcher instance.
+// StackTrace returns the workflow stack trace from the PHP worker.
 func (wp *Workflow) StackTrace() string {
 	result, err := wp.runCommand(
+		context.Background(),
 		internal.GetStackTrace{
 			RunID: wp.env.WorkflowInfo().WorkflowExecution.RunID,
 		},
 		nil,
 		wp.header,
 	)
-
 	if err != nil {
 		return err.Error()
 	}
 
-	var stacktrace string
+	if result.Failure != nil {
+		return wp.failureConverter().FailureToError(result.Failure).Error()
+	}
+
 	if len(result.Payloads.GetPayloads()) == 0 {
 		return ""
 	}
 
-	err = wp.env.GetDataConverter().FromPayload(result.Payloads.Payloads[0], &stacktrace)
-	if err != nil {
+	var stacktrace string
+	if err = wp.env.GetDataConverter().FromPayload(result.Payloads.Payloads[0], &stacktrace); err != nil {
 		return err.Error()
 	}
 
 	return stacktrace
 }
 
+// Close releases workflow state and sends DestroyWorkflow with a bounded timeout.
 func (wp *Workflow) Close() {
 	wp.log.Debug("close workflow", "RunID", wp.env.WorkflowInfo().WorkflowExecution.RunID)
-	// when closing the workflow, we should drain(execute) unhandled updates
-	if wp.env.DrainUnhandledUpdates() {
-		wp.log.Info("drained unhandled updates")
+
+	clear(wp.updateCompleteCb)
+	clear(wp.updateValidateCb)
+	clear(wp.nexusAbandonOps)
+	clear(wp.callbacks)
+	wp.callbacks = nil
+	clear(wp.pipeline)
+	wp.pipeline = nil
+
+	ctx, cancel := context.WithTimeout(context.Background(), destroyWorkflowTimeout)
+	defer cancel()
+
+	_, _ = wp.runCommand(ctx, internal.DestroyWorkflow{RunID: wp.env.WorkflowInfo().WorkflowExecution.RunID}, nil, wp.header)
+	wp.mq.Flush()
+}
+
+func (wp *Workflow) failureConverter() converter.FailureConverter {
+	if wp.env != nil {
+		if fc := wp.env.GetFailureConverter(); fc != nil {
+			return fc
+		}
 	}
 
-	clear(wp.updatesQueue)
-	clear(wp.updateCompleteCb)
+	return temporal.GetDefaultFailureConverter()
+}
 
-	// send destroy command
-	_, _ = wp.runCommand(internal.DestroyWorkflow{RunID: wp.env.WorkflowInfo().WorkflowExecution.RunID}, nil, wp.header)
-	// flush queue
-	wp.mq.Flush()
+func (wp *Workflow) completedPayloads() (*commonpb.Payloads, error) {
+	if wp.completedPayload != nil {
+		return wp.completedPayload, nil
+	}
+
+	p, err := wp.env.GetDataConverter().ToPayloads(completed)
+	if err != nil {
+		return nil, err
+	}
+
+	wp.completedPayload = p
+	return p, nil
 }

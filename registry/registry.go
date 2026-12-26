@@ -11,8 +11,8 @@ import (
 // Listen runs immediately if a value already exists for the ID, or waits for the next Push.
 type Registry[T any] struct {
 	sync.Mutex
-	ids       sync.Map
-	listeners sync.Map
+	ids       map[uint64]entry[T]
+	listeners map[uint64]ListenerFunc[T]
 }
 
 // ListenerFunc handles one (value, err) result for an ID.
@@ -23,33 +23,52 @@ type entry[T any] struct {
 	err   error
 }
 
+// Listen registers cl for id, or invokes cl immediately if Push already stored an entry for id.
 func (c *Registry[T]) Listen(id uint64, cl ListenerFunc[T]) {
-	c.listeners.Store(id, cl)
-	val, exist := c.ids.Load(id)
-	if exist {
-		c.Lock()
-		e := val.(entry[T])
-		cl(e.value, e.err)
-		c.Unlock()
+	if cl == nil {
+		return
 	}
+
+	c.Lock()
+	if e, exist := c.ids[id]; exist {
+		c.Unlock()
+		cl(e.value, e.err)
+		return
+	}
+
+	if c.listeners == nil {
+		c.listeners = make(map[uint64]ListenerFunc[T])
+	}
+	c.listeners[id] = cl
+	c.Unlock()
 }
 
+// Push stores (value, err) for id and invokes a registered listener outside the lock.
 func (c *Registry[T]) Push(id uint64, value T, err error) {
-	c.ids.Store(id, entry[T]{value: value, err: err})
-	l, exist := c.listeners.Load(id)
+	c.Lock()
+	if c.ids == nil {
+		c.ids = make(map[uint64]entry[T])
+	}
+	c.ids[id] = entry[T]{value: value, err: err}
+
+	listener, exist := c.listeners[id]
 	if exist {
-		c.Lock()
-		list := l.(ListenerFunc[T])
-		list(value, err)
-		c.Unlock()
+		delete(c.listeners, id)
+	}
+	c.Unlock()
+
+	if exist {
+		listener(value, err)
 	}
 }
 
 // Discard deletes any stored entry and listener for id.
 // Callers invoke Discard when the ID is no longer needed to bound memory use.
 func (c *Registry[T]) Discard(id uint64) {
-	c.ids.Delete(id)
-	c.listeners.Delete(id)
+	c.Lock()
+	delete(c.ids, id)
+	delete(c.listeners, id)
+	c.Unlock()
 }
 
 // IDRegistry stores child workflow execution IDs until listeners consume them.

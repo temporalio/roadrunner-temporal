@@ -2,6 +2,9 @@ name: Linters
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   golangci-lint:
     name: Golang-CI (lint)
@@ -17,5 +20,15 @@ jobs:
 
       - name: Run linter
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        env:
+          GOWORK: off
         with:
-          args: --timeout=10m --build-tags=safe
+          args: --timeout=10m --build-tags=debug
+
+      - name: Run tests linter
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        env:
+          GOWORK: off
+        with:
+          working-directory: tests
+          args: --timeout=10m --config=../.golangci.yml ./...

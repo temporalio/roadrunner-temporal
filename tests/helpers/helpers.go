@@ -1,7 +1,6 @@
 package helpers
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -13,8 +12,6 @@ import (
 
 	mocklogger "tests/mock"
 
-	"github.com/roadrunner-server/status/v6"
-
 	configImpl "github.com/roadrunner-server/config/v6"
 	"github.com/roadrunner-server/endure/v2"
 	"github.com/roadrunner-server/informer/v6"
@@ -22,6 +19,7 @@ import (
 	"github.com/roadrunner-server/resetter/v6"
 	"github.com/roadrunner-server/rpc/v6"
 	"github.com/roadrunner-server/server/v6"
+	"github.com/roadrunner-server/status/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	roadrunnerTemporal "github.com/temporalio/roadrunner-temporal/v6"
@@ -38,23 +36,60 @@ const (
 )
 
 type Configurer interface {
-	// UnmarshalKey takes a single key and unmarshal it into a Struct.
+	// UnmarshalKey unmarshals a single configuration key into out.
 	UnmarshalKey(name string, out any) error
-	// Has checks if a config section exists.
+	// Has reports whether a configuration section exists.
 	Has(name string) bool
 }
 
+// TestServer holds a connected Temporal client and an idempotent container stop function.
 type TestServer struct {
 	Client temporalClient.Client
+	Stop   func()
 }
 
-func NewTestServer(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, configPath string) *TestServer {
-	startContainer(t, stopCh, wg, configPath, &logger.Plugin{}, &status.Plugin{})
-	return dial(t, temporalClient.ConnectionOptions{})
+// InitContainer registers and initializes the RoadRunner container with the base and extra plugins.
+func InitContainer(cfgPath string, plugins ...any) (*endure.Endure, error) {
+	container := endure.New(slog.LevelDebug, endure.GracefulShutdownTimeout(time.Minute))
+
+	cfg := &configImpl.Plugin{
+		Timeout: time.Minute,
+		Path:    cfgPath,
+		Version: rrVersion,
+	}
+
+	err := container.RegisterAll(append([]any{
+		cfg,
+		&roadrunnerTemporal.Plugin{},
+		&resetter.Plugin{},
+		&informer.Plugin{},
+		&server.Plugin{},
+		&rpc.Plugin{},
+	}, plugins...)...)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := container.Init(); err != nil {
+		return nil, err
+	}
+
+	return container, nil
 }
 
-func NewTestServerTLS(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, configName string) *TestServer {
-	startContainer(t, stopCh, wg, "../configs/tls/"+configName, &logger.Plugin{})
+// NewTestServer starts RoadRunner with logger and status plugins and dials Temporal without TLS.
+func NewTestServer(t *testing.T, configPath string) *TestServer {
+	t.Helper()
+
+	stop := startContainer(t, configPath, &logger.Plugin{}, &status.Plugin{})
+	return dial(t, temporalClient.ConnectionOptions{}, stop)
+}
+
+// NewTestServerTLS starts RoadRunner and dials Temporal with the test mTLS client certificates.
+func NewTestServerTLS(t *testing.T, configPath string) *TestServer {
+	t.Helper()
+
+	stop := startContainer(t, configPath, &logger.Plugin{})
 
 	cert, err := tls.LoadX509KeyPair("../env/temporal_tls/certs/client.pem", "../env/temporal_tls/certs/client.key")
 	require.NoError(t, err)
@@ -80,77 +115,82 @@ func NewTestServerTLS(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, co
 			RootCAs:      certPool,
 			ServerName:   "tls-sample",
 		},
-	})
+	}, stop)
 }
 
-func NewTestServerWithInterceptor(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, configPath string) *TestServer {
-	startContainer(t, stopCh, wg, configPath, &logger.Plugin{}, &TemporalInterceptorPlugin{})
-	return dial(t, temporalClient.ConnectionOptions{})
+// NewTestServerWithPlugins starts RoadRunner with logger and extra plugins and dials Temporal.
+func NewTestServerWithPlugins(t *testing.T, configPath string, plugins ...any) *TestServer {
+	t.Helper()
+
+	stop := startContainer(t, configPath, append([]any{&logger.Plugin{}}, plugins...)...)
+	return dial(t, temporalClient.ConnectionOptions{}, stop)
 }
 
-func NewTestServerWithDataConverter(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup) *TestServer {
-	startContainer(t, stopCh, wg, "../configs/.rr-data-converter.yaml", &logger.Plugin{}, &TestDataConverterPlugin{})
-	return dial(t, temporalClient.ConnectionOptions{})
-}
+// NewTestServerWithOtelInterceptor starts RoadRunner with an in-memory OpenTelemetry interceptor.
+func NewTestServerWithOtelInterceptor(t *testing.T) (*TestServer, *InMemoryOtelInterceptorPlugin) {
+	t.Helper()
 
-func NewTestServerWithOtelInterceptor(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup) (*TestServer, *InMemoryOtelInterceptorPlugin) {
 	otelPlugin := NewInMemoryOtelInterceptorPlugin(t)
-	startContainer(t, stopCh, wg, "../configs/.rr-proto.yaml", &logger.Plugin{}, otelPlugin)
-	return dial(t, temporalClient.ConnectionOptions{}), otelPlugin
+	stop := startContainer(t, "../configs/.rr-proto.yaml", &logger.Plugin{}, otelPlugin)
+	return dial(t, temporalClient.ConnectionOptions{}, stop), otelPlugin
 }
 
-func NewTestServerWithLogObserver(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, configPath string) *mocklogger.ObservedLogs {
+// NewTestServerWithLogObserver starts RoadRunner with an in-memory slog observer.
+func NewTestServerWithLogObserver(t *testing.T, configPath string) *mocklogger.ObservedLogs {
+	t.Helper()
+
 	l, oLogger := mocklogger.SlogTestLogger(slog.LevelDebug)
-	startContainer(t, stopCh, wg, configPath, l)
+	startContainer(t, configPath, l)
 	return oLogger
 }
 
-// startContainer registers, initializes and serves the base plugins and the extra plugins.
-// It calls wg.Done after the container stops on a vertex error or on stopCh.
-func startContainer(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, cfgPath string, plugins ...any) {
-	container := endure.New(slog.LevelDebug, endure.GracefulShutdownTimeout(time.Minute))
+// NewTestServerWithExternalStorage starts RoadRunner with extra plugins and dials with external storage.
+func NewTestServerWithExternalStorage(t *testing.T, configPath string, storage converter.ExternalStorage, plugins ...any) *TestServer {
+	t.Helper()
 
-	cfg := &configImpl.Plugin{
-		Timeout: time.Minute,
-		Path:    cfgPath,
-		Version: rrVersion,
-	}
+	stop := startContainer(t, configPath, append([]any{&logger.Plugin{}}, plugins...)...)
+	return dialWithExternalStorage(t, temporalClient.ConnectionOptions{}, storage, stop)
+}
 
-	err := container.RegisterAll(append([]any{
-		cfg,
-		&roadrunnerTemporal.Plugin{},
-		&resetter.Plugin{},
-		&informer.Plugin{},
-		&server.Plugin{},
-		&rpc.Plugin{},
-	}, plugins...)...)
+// startContainer serves the container and registers an idempotent stop hook on t.Cleanup.
+func startContainer(t *testing.T, cfgPath string, plugins ...any) func() {
+	t.Helper()
+
+	container, err := InitContainer(cfgPath, plugins...)
 	require.NoError(t, err)
-	require.NoError(t, container.Init())
 
 	errCh, err := container.Serve()
 	require.NoError(t, err)
 
-	go func() {
-		defer wg.Done()
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
 		select {
 		case er := <-errCh:
 			assert.Fail(t, fmt.Sprintf("got error from vertex: %s, error: %v", er.VertexID, er.Error))
 		case <-stopCh:
 		}
 		assert.NoError(t, container.Stop())
-	}()
+	})
+
+	stop := sync.OnceFunc(func() {
+		close(stopCh)
+		wg.Wait()
+	})
+	t.Cleanup(stop)
+
+	return stop
 }
 
-func NewTestServerWithExternalStorage(t *testing.T, stopCh chan struct{}, wg *sync.WaitGroup, configPath string, storage converter.ExternalStorage, plugins ...any) *TestServer {
-	startContainer(t, stopCh, wg, configPath, append([]any{&logger.Plugin{}}, plugins...)...)
-	return dialWithExternalStorage(t, temporalClient.ConnectionOptions{}, storage)
+func dial(t *testing.T, co temporalClient.ConnectionOptions, stop func()) *TestServer {
+	t.Helper()
+
+	return dialWithExternalStorage(t, co, converter.ExternalStorage{}, stop)
 }
 
-func dial(t *testing.T, co temporalClient.ConnectionOptions) *TestServer {
-	return dialWithExternalStorage(t, co, converter.ExternalStorage{})
-}
+func dialWithExternalStorage(t *testing.T, co temporalClient.ConnectionOptions, storage converter.ExternalStorage, stop func()) *TestServer {
+	t.Helper()
 
-func dialWithExternalStorage(t *testing.T, co temporalClient.ConnectionOptions, storage converter.ExternalStorage) *TestServer {
 	client, err := temporalClient.Dial(temporalClient.Options{
 		HostPort:          "127.0.0.1:7233",
 		Namespace:         "default",
@@ -160,15 +200,20 @@ func dialWithExternalStorage(t *testing.T, co temporalClient.ConnectionOptions, 
 		ExternalStorage:   storage,
 	})
 	require.NoError(t, err)
+	t.Cleanup(client.Close)
 
 	return &TestServer{
 		Client: client,
+		Stop:   stop,
 	}
 }
 
-func (s *TestServer) AssertContainsEvent(client temporalClient.Client, t *testing.T, w temporalClient.WorkflowRun, assert func(*history.HistoryEvent) bool) {
-	i := client.GetWorkflowHistory(
-		context.Background(),
+// AssertContainsEvent verifies that workflow history contains at least one event matching match.
+func (s *TestServer) AssertContainsEvent(t *testing.T, w temporalClient.WorkflowRun, match func(*history.HistoryEvent) bool) {
+	t.Helper()
+
+	i := s.Client.GetWorkflowHistory(
+		t.Context(),
 		w.GetID(),
 		w.GetRunID(),
 		false,
@@ -187,15 +232,18 @@ func (s *TestServer) AssertContainsEvent(client temporalClient.Client, t *testin
 			break
 		}
 
-		if assert(e) {
+		if match(e) {
 			break
 		}
 	}
 }
 
-func (s *TestServer) AssertNotContainsEvent(client temporalClient.Client, t *testing.T, w temporalClient.WorkflowRun, assert func(*history.HistoryEvent) bool) {
-	i := client.GetWorkflowHistory(
-		context.Background(),
+// AssertNotContainsEvent verifies that workflow history contains no event matching match.
+func (s *TestServer) AssertNotContainsEvent(t *testing.T, w temporalClient.WorkflowRun, match func(*history.HistoryEvent) bool) {
+	t.Helper()
+
+	i := s.Client.GetWorkflowHistory(
+		t.Context(),
 		w.GetID(),
 		w.GetRunID(),
 		false,
@@ -209,7 +257,7 @@ func (s *TestServer) AssertNotContainsEvent(client temporalClient.Client, t *tes
 			break
 		}
 
-		if assert(e) {
+		if match(e) {
 			t.Error("found unexpected event")
 			break
 		}

@@ -1,48 +1,39 @@
 package tests
 
 import (
-	"context"
-	"sync"
 	"testing"
 	"tests/helpers"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 )
 
 func Test_OtlpInterceptor(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-
-	s, otelInterceptor := helpers.NewTestServerWithOtelInterceptor(t, stopCh, wg)
+	s, otelInterceptor := helpers.NewTestServerWithOtelInterceptor(t)
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"SimpleWorkflow",
 		"test-input",
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
+	require.NoError(t, w.Get(t.Context(), &result))
 	assert.Equal(t, "TEST-INPUT", result)
 
-	we, err := s.Client.DescribeWorkflowExecution(context.Background(), w.GetID(), w.GetRunID())
-	assert.NoError(t, err)
-	assert.Equal(t, "Completed", we.WorkflowExecutionInfo.Status.String())
+	we, err := s.Client.DescribeWorkflow(t.Context(), w.GetID(), w.GetRunID())
+	require.NoError(t, err)
+	assert.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, we.Status)
 
-	stopCh <- struct{}{}
-	wg.Wait()
+	s.Stop()
 
 	spans := otelInterceptor.Exp.GetSpans()
 	require.NotEmpty(t, spans, "expected OTEL spans to be captured")
-
 	require.Contains(t, spanNames(spans), "RunActivity:SimpleActivity.echo")
 }
 

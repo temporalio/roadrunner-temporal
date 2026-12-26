@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"sync"
 	"testing"
 	"tests/helpers"
 	"time"
@@ -21,10 +20,7 @@ import (
 )
 
 func Test_NexusOperationFromWorkflow(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-nexus.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-nexus.yaml")
 	assert.Equal(t, []string{"GreetingService"}, helpers.GetNexusServices(t))
 	endpoint := createNexusEndpoint(t, s)
 
@@ -51,7 +47,7 @@ func Test_NexusOperationFromWorkflow(t *testing.T) {
 		var result string
 		require.NoError(t, w.Get(t.Context(), &result))
 		assert.Equal(t, "Hello, world!", result)
-		s.AssertNotContainsEvent(s.Client, t, w, isOperationStarted)
+		s.AssertNotContainsEvent(t, w, isOperationStarted)
 	})
 
 	t.Run("headers", func(t *testing.T) {
@@ -68,7 +64,7 @@ func Test_NexusOperationFromWorkflow(t *testing.T) {
 		var result string
 		require.NoError(t, w.Get(t.Context(), &result))
 		assert.Equal(t, "Hello async, world!", result)
-		s.AssertContainsEvent(s.Client, t, w, isOperationStarted)
+		s.AssertContainsEvent(t, w, isOperationStarted)
 	})
 
 	t.Run("failure", func(t *testing.T) {
@@ -161,16 +157,15 @@ func Test_NexusOperationFromWorkflow(t *testing.T) {
 		_, ok := errors.AsType[*temporal.CanceledError](w.Get(t.Context(), nil))
 		require.True(t, ok)
 
-		handler, err := s.Client.DescribeWorkflowExecution(t.Context(), requestID, "")
+		handler, err := s.Client.DescribeWorkflow(t.Context(), requestID, "")
 		require.NoError(t, err)
-		assert.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_CANCELED, handler.GetWorkflowExecutionInfo().GetStatus())
+		assert.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_CANCELED, handler.Status)
 	})
-
-	stopCh <- struct{}{}
-	wg.Wait()
 }
 
 func createNexusEndpoint(t *testing.T, s *helpers.TestServer) string {
+	t.Helper()
+
 	name := "rr-nexus-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	created, err := s.Client.OperatorService().CreateNexusEndpoint(t.Context(), &operatorservice.CreateNexusEndpointRequest{
 		Spec: &nexuspb.EndpointSpec{
@@ -184,6 +179,7 @@ func createNexusEndpoint(t *testing.T, s *helpers.TestServer) string {
 	})
 	require.NoError(t, err)
 
+	// Use context.Background because t.Context is canceled before t.Cleanup runs.
 	t.Cleanup(func() {
 		_, err := s.Client.OperatorService().DeleteNexusEndpoint(context.Background(), &operatorservice.DeleteNexusEndpointRequest{
 			Id:      created.GetEndpoint().GetId(),
