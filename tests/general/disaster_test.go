@@ -1,10 +1,9 @@
 package tests
 
 import (
-	"context"
+	"fmt"
 	"os"
-	"sync"
-	"syscall"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,387 +11,253 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 )
 
+type disasterMode struct {
+	name       string
+	config     string
+	workerFile string
+}
+
+var disasterModes = []disasterMode{ //nolint:gochecknoglobals // Shared table for disaster recovery tests.
+	{name: "activity", config: "../configs/.rr-proto.yaml", workerFile: "worker.php"},
+	{name: "local_activity", config: "../configs/.rr-proto-la.yaml", workerFile: "worker-la.php"},
+}
+
+// newTempWorkerConfig creates a temporary PHP wrapper and RoadRunner config in t.TempDir.
+// Disaster tests rename the temporary wrapper instead of mutating tracked repository files.
+func newTempWorkerConfig(t *testing.T, scriptName string) (cfgPath, wrapperPath string) {
+	t.Helper()
+
+	targetScript, err := filepath.Abs(filepath.Join("../php_test_files", scriptName))
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	wrapperPath = filepath.Join(dir, scriptName)
+	wrapperSrc := fmt.Sprintf("<?php\nrequire %q;\n", targetScript)
+	require.NoError(t, os.WriteFile(wrapperPath, []byte(wrapperSrc), 0o600))
+
+	cfgContent := fmt.Sprintf(`version: '3'
+
+rpc:
+  listen: tcp://127.0.0.1:6001
+
+server:
+  command: "php %s"
+
+temporal:
+  address: "127.0.0.1:7233"
+  cache_size: 10
+  activities:
+    num_workers: 4
+
+logs:
+  mode: development
+  level: debug
+`, wrapperPath)
+
+	cfgPath = filepath.Join(dir, ".rr-disaster.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(cfgContent), 0o600))
+	return cfgPath, wrapperPath
+}
+
 func Test_WorkerError_DisasterRecovery(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range disasterModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	workers := helpers.GetWorkers(t)
-	require.Len(t, workers, 5)
+			workers := helpers.GetWorkers(t)
+			require.Len(t, workers, 5)
 
-	p, err := os.FindProcess(int(workers[0].Pid))
-	assert.NoError(t, err)
+			p, err := os.FindProcess(int(workers[0].Pid))
+			require.NoError(t, err)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"TimerWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	time.Sleep(time.Millisecond * 750)
+			waitForHistoryEvent(t, s.Client, w, enums.EVENT_TYPE_TIMER_STARTED)
 
-	// must fully recover with new worker
-	assert.NoError(t, p.Kill())
+			// Kill the workflow worker while the timer runs; the pool must recover cleanly.
+			require.NoError(t, p.Kill())
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "hello world", result)
+		})
+	}
 }
 
 func Test_ResetAll(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range disasterModes {
+		t.Run(mode.name, func(t *testing.T) {
+			s := helpers.NewTestServer(t, mode.config)
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-	time.Sleep(time.Millisecond * 750)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"TimerWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "hello world", result)
 
-	helpers.ResetWorkers(t)
+			helpers.ResetWorkers(t)
 
-	w, err = s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-	time.Sleep(time.Millisecond * 750)
+			w, err = s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"TimerWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-
-	stopCh <- struct{}{}
-	wg.Wait()
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "hello world", result)
+		})
+	}
 }
 
 func Test_ResetWFWorker(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"TimerWorkflow",
 		"Hello World",
 	)
-	assert.NoError(t, err)
-	time.Sleep(time.Millisecond * 750)
+	require.NoError(t, err)
 
 	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
+	require.NoError(t, w.Get(t.Context(), &result))
 	assert.Equal(t, "hello world", result)
 
 	wrks := helpers.GetWorkers(t)
+	require.Len(t, wrks, 5)
 
-	for i := 0; i < len(wrks); i++ {
-		_ = syscall.Kill(int(wrks[i].Pid), syscall.SIGKILL)
-		time.Sleep(time.Second * 2)
+	oldPIDs := make(map[int64]struct{}, len(wrks))
+	for i := range wrks {
+		oldPIDs[wrks[i].Pid] = struct{}{}
+		proc, errF := os.FindProcess(int(wrks[i].Pid))
+		require.NoError(t, errF)
+		require.NoError(t, proc.Kill())
 	}
 
-	time.Sleep(time.Second * 10)
+	// Wait until RoadRunner replaces every killed worker process.
+	require.Eventually(t, func() bool {
+		current := helpers.GetWorkers(t)
+		if len(current) != 5 {
+			return false
+		}
+		for i := range current {
+			if _, stillOld := oldPIDs[current[i].Pid]; stillOld {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 200*time.Millisecond)
 
 	w, err = s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"TimerWorkflow",
 		"Hello World",
 	)
-	assert.NoError(t, err)
-	time.Sleep(time.Millisecond * 750)
+	require.NoError(t, err)
 
-	assert.NoError(t, w.Get(context.Background(), &result))
+	require.NoError(t, w.Get(t.Context(), &result))
 	assert.Equal(t, "hello world", result)
-
-	stopCh <- struct{}{}
-	wg.Wait()
 }
 
 func Test_ActivityError_DisasterRecovery(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range disasterModes {
+		t.Run(mode.name, func(t *testing.T) {
+			cfgPath, wrapperPath := newTempWorkerConfig(t, mode.workerFile)
+			backupPath := wrapperPath + ".bak"
 
-	defer func() {
-		// always restore script
-		_ = os.Rename("../php_test_files/worker.bak", "../php_test_files/worker.php")
-	}()
+			s := helpers.NewTestServer(t, cfgPath)
 
-	// Makes worker pool unable to recover for some time
-	_ = os.Rename("../php_test_files/worker.php", "../php_test_files/worker.bak")
+			require.NoError(t, os.Rename(wrapperPath, backupPath))
+			t.Cleanup(func() {
+				_ = os.Rename(backupPath, wrapperPath)
+			})
 
-	// destroys all workers in activities
+			// Kill all activity workers while the temporary wrapper is missing.
+			workers := helpers.GetWorkers(t)
+			require.Len(t, workers, 5)
 
-	workers := helpers.GetWorkers(t)
-	require.Len(t, workers, 5)
+			for i := 1; i < len(workers); i++ {
+				p, err := os.FindProcess(int(workers[i].Pid))
+				require.NoError(t, err)
+				require.NoError(t, p.Kill())
+			}
 
-	for i := 1; i < len(workers); i++ {
-		p, err := os.FindProcess(int(workers[i].Pid))
-		require.NoError(t, err)
-		require.NoError(t, p.Kill())
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"SimpleWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
+
+			// Keep the wrapper missing briefly so the pool retries allocation before recovery.
+			time.Sleep(750 * time.Millisecond)
+
+			require.NoError(t, os.Rename(backupPath, wrapperPath))
+
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "HELLO WORLD", result)
+		})
 	}
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SimpleWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	// activity can't complete at this moment
-	time.Sleep(time.Millisecond * 750)
-
-	// restore the script and recover activity pool
-	_ = os.Rename("../php_test_files/worker.bak", "../php_test_files/worker.php")
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "HELLO WORLD", result)
-	stopCh <- struct{}{}
-	wg.Wait()
 }
 
 func Test_WorkerError_DisasterRecovery_Heavy(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	for _, mode := range disasterModes {
+		t.Run(mode.name, func(t *testing.T) {
+			cfgPath, wrapperPath := newTempWorkerConfig(t, mode.workerFile)
+			backupPath := wrapperPath + ".bak"
 
-	defer func() {
-		// always restore script
-		_ = os.Rename("../php_test_files/worker.bak", "../php_test_files/worker.php")
-	}()
+			s := helpers.NewTestServer(t, cfgPath)
 
-	// Makes worker pool unable to recover for some time
-	require.NoError(t, os.Rename("../php_test_files/worker.php", "../php_test_files/worker.bak"))
+			require.NoError(t, os.Rename(wrapperPath, backupPath))
+			t.Cleanup(func() {
+				_ = os.Rename(backupPath, wrapperPath)
+			})
 
-	workers := helpers.GetWorkers(t)
-	p, err := os.FindProcess(int(workers[0].Pid))
-	assert.NoError(t, err)
+			workers := helpers.GetWorkers(t)
+			require.Len(t, workers, 5)
 
-	// must fully recover with new worker
-	assert.NoError(t, p.Kill())
+			p, err := os.FindProcess(int(workers[0].Pid))
+			require.NoError(t, err)
+			require.NoError(t, p.Kill())
 
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
+			w, err := s.Client.ExecuteWorkflow(
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				"TimerWorkflow",
+				"Hello World",
+			)
+			require.NoError(t, err)
 
-	time.Sleep(time.Second * 5)
+			// Keep the wrapper missing long enough to force multiple workflow pool respawn failures.
+			time.Sleep(3 * time.Second)
 
-	// restore the script and recover activity pool
-	_ = os.Rename("../php_test_files/worker.bak", "../php_test_files/worker.php")
+			require.NoError(t, os.Rename(backupPath, wrapperPath))
 
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-// ----- LA
-
-func Test_WorkerError_DisasterRecovery_HeavyLA(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	defer func() {
-		// always restore script
-		_ = os.Rename("../php_test_files/worker-la.bak", "../php_test_files/worker-la.php")
-	}()
-
-	// Makes worker pool unable to recover for some time
-	require.NoError(t, os.Rename("../php_test_files/worker-la.php", "../php_test_files/worker-la.bak"))
-
-	workers := helpers.GetWorkers(t)
-	p, err := os.FindProcess(int(workers[0].Pid))
-	assert.NoError(t, err)
-
-	// must fully recover with new worker
-	assert.NoError(t, p.Kill())
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	time.Sleep(time.Second * 5)
-
-	// restore the script and recover activity pool
-	_ = os.Rename("../php_test_files/worker-la.bak", "../php_test_files/worker-la.php")
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_WorkerErrorLA_DisasterRecovery(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	workers := helpers.GetWorkers(t)
-	require.Len(t, workers, 5)
-
-	p, err := os.FindProcess(int(workers[0].Pid))
-	assert.NoError(t, err)
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	time.Sleep(time.Second)
-
-	// must fully recover with new worker
-	assert.NoError(t, p.Kill())
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ResetLAAll(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-	time.Sleep(time.Millisecond * 750)
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-
-	helpers.ResetWorkers(t)
-
-	w, err = s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"TimerWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-	time.Sleep(time.Millisecond * 750)
-
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "hello world", result)
-
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_ActivityErrorLA_DisasterRecovery(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	defer func() {
-		// always restore script
-		_ = os.Rename("../php_test_files/worker-la.bak", "../php_test_files/worker-la.php")
-	}()
-
-	// Makes worker pool unable to recover for some time
-	_ = os.Rename("../php_test_files/worker-la.php", "../php_test_files/worker-la.bak")
-
-	// destroys all workers in activities
-
-	workers := helpers.GetWorkers(t)
-	require.Len(t, workers, 5)
-
-	for i := 1; i < len(workers); i++ {
-		p, err := os.FindProcess(int(workers[i].Pid))
-		require.NoError(t, err)
-		require.NoError(t, p.Kill())
+			var result string
+			require.NoError(t, w.Get(t.Context(), &result))
+			assert.Equal(t, "hello world", result)
+		})
 	}
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"SimpleWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	// activity can't complete at this moment
-	time.Sleep(time.Second)
-
-	// restore the script and recover activity pool
-	_ = os.Rename("../php_test_files/worker-la.bak", "../php_test_files/worker-la.php")
-
-	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
-	assert.Equal(t, "HELLO WORLD", result)
-	stopCh <- struct{}{}
-	wg.Wait()
 }

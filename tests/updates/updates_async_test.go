@@ -27,24 +27,38 @@ const (
 	awaitsUpdateGreetWF = "AwaitsUpdate.greet"
 )
 
-func Test_Updates_9(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+func cleanupWorkflowExecution(t *testing.T, s *helpers.TestServer, w client.WorkflowRun) {
+	t.Helper()
+
+	// Use context.Background because t.Context is canceled before t.Cleanup runs.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		_, err := s.Client.WorkflowService().DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{
+			Namespace: "default",
+			WorkflowExecution: &common.WorkflowExecution{
+				WorkflowId: w.GetID(),
+				RunId:      w.GetRunID(),
+			},
+		})
+		require.NoError(t, err)
+	})
+}
+
+func Test_Updates_AwaitWithTimeout(t *testing.T) {
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		awaitsUpdateGreetWF)
-
+		ctx,
+		client.StartWorkflowOptions{TaskQueue: "default"},
+		awaitsUpdateGreetWF,
+	)
 	require.NoError(t, err)
-	time.Sleep(time.Second)
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	cleanupWorkflowExecution(t, s, w)
 
 	handle, err := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 		RunID:        w.GetRunID(),
@@ -55,60 +69,40 @@ func Test_Updates_9(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	var result any
+	var result string
+	require.NoError(t, handle.Get(ctx, &result))
+	require.Equal(t, "fallback", result)
 
-	err = handle.Get(context.Background(), &result)
-	require.NoError(t, err)
-	require.Equal(t, "fallback", result.(string))
+	require.NoError(t, s.Client.SignalWorkflow(ctx, w.GetID(), w.GetRunID(), exitSig, nil))
 
-	err = s.Client.SignalWorkflow(context.Background(), w.GetID(), w.GetRunID(), exitSig, nil)
-	require.NoError(t, err)
-	time.Sleep(time.Second)
+	var wfResult map[string]any
+	require.NoError(t, w.Get(ctx, &wfResult))
+	require.Equal(t, map[string]any{"key": "fallback"}, wfResult)
 
-	err = s.Client.GetWorkflow(ctx, w.GetID(), w.GetRunID()).Get(context.Background(), &result)
-	require.NoError(t, err)
-	require.Equal(t, map[string]any{"key": "fallback"}, result.(map[string]any))
-
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
+	s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
 		return event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
-	})
-
-	stopCh <- struct{}{}
-	wg.Wait()
-
-	t.Cleanup(func() {
-		_, errd := s.Client.WorkflowService().DeleteWorkflowExecution(context.Background(), &workflowservice.DeleteWorkflowExecutionRequest{
-			Namespace: "default",
-			WorkflowExecution: &common.WorkflowExecution{
-				WorkflowId: w.GetID(),
-				RunId:      w.GetRunID(),
-			},
-		})
-		require.NoError(t, errd)
-		s.Client.Close()
 	})
 }
 
-func Test_Updates_10(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(2)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+func Test_Updates_AwaitAndResolveWithQuery(t *testing.T) {
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		awaitsUpdateGreetWF)
-
+		ctx,
+		client.StartWorkflowOptions{TaskQueue: "default"},
+		awaitsUpdateGreetWF,
+	)
 	require.NoError(t, err)
-	time.Sleep(time.Second)
+	cleanupWorkflowExecution(t, s, w)
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
+	accepted := make(chan struct{})
+	awaitErrCh := make(chan error, 1)
 
+	var wg sync.WaitGroup
+	wg.Go(func() {
 		handle, err2 := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 			RunID:        w.GetRunID(),
 			WorkflowID:   w.GetID(),
@@ -116,31 +110,34 @@ func Test_Updates_10(t *testing.T) {
 			Args:         []any{"key"},
 			WaitForStage: client.WorkflowUpdateStageAccepted,
 		})
-		require.NoError(t, err2)
+		close(accepted)
+		if err2 != nil {
+			awaitErrCh <- fmt.Errorf("await update failed: %w", err2)
+			return
+		}
 
-		var result any
-		err2 = handle.Get(context.Background(), &result)
-		require.NoError(t, err2)
-		require.Equal(t, "resolved", result.(string))
-		wg.Done()
-	}()
+		var result string
+		if err2 = handle.Get(ctx, &result); err2 != nil {
+			awaitErrCh <- fmt.Errorf("await update get failed: %w", err2)
+			return
+		}
+		if result != "resolved" {
+			awaitErrCh <- fmt.Errorf("unexpected await result: got %q, want %q", result, "resolved")
+			return
+		}
+		awaitErrCh <- nil
+	})
 
-	time.Sleep(time.Second * 3)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	<-accepted
 
 	queryResult, err := s.Client.QueryWorkflow(ctx, w.GetID(), w.GetRunID(), getValueQuery, "key")
 	require.NoError(t, err)
 
 	var queryRes string
-	err = queryResult.Get(&queryRes)
-	require.NoError(t, err)
+	require.NoError(t, queryResult.Get(&queryRes))
 	require.Equal(t, "", queryRes)
 
-	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel3()
-
-	handle, err := s.Client.UpdateWorkflow(ctx3, client.UpdateWorkflowOptions{
+	handle, err := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 		RunID:        w.GetRunID(),
 		WorkflowID:   w.GetID(),
 		UpdateName:   resolveValueM,
@@ -150,234 +147,145 @@ func Test_Updates_10(t *testing.T) {
 	require.NoError(t, err)
 
 	var resultaw string
-	err = handle.Get(context.Background(), &resultaw)
-	require.NoError(t, err)
+	require.NoError(t, handle.Get(ctx, &resultaw))
 	require.Equal(t, "resolved", resultaw)
+
+	wg.Wait()
+	require.NoError(t, <-awaitErrCh)
 
 	queryResult2, err := s.Client.QueryWorkflow(ctx, w.GetID(), w.GetRunID(), getValueQuery, "key")
 	require.NoError(t, err)
 
 	var queryRes2 string
-	err = queryResult2.Get(&queryRes2)
-	require.NoError(t, err)
+	require.NoError(t, queryResult2.Get(&queryRes2))
 	require.Equal(t, "resolved", queryRes2)
 
-	err = s.Client.SignalWorkflow(context.Background(), w.GetID(), w.GetRunID(), exitSig, nil)
-	require.NoError(t, err)
-	time.Sleep(time.Second)
+	require.NoError(t, s.Client.SignalWorkflow(ctx, w.GetID(), w.GetRunID(), exitSig, nil))
 
-	var wfresult any
-	err = s.Client.GetWorkflow(ctx, w.GetID(), w.GetRunID()).Get(context.Background(), &wfresult)
-	require.NoError(t, err)
-	require.Equal(t, map[string]any{"key": "resolved"}, wfresult.(map[string]any))
+	var wfResult map[string]any
+	require.NoError(t, w.Get(ctx, &wfResult))
+	require.Equal(t, map[string]any{"key": "resolved"}, wfResult)
 
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
+	s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
 		return event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
-	})
-
-	stopCh <- struct{}{}
-	wg.Wait()
-
-	t.Cleanup(func() {
-		_, errd := s.Client.WorkflowService().DeleteWorkflowExecution(context.Background(), &workflowservice.DeleteWorkflowExecutionRequest{
-			Namespace: "default",
-			WorkflowExecution: &common.WorkflowExecution{
-				WorkflowId: w.GetID(),
-				RunId:      w.GetRunID(),
-			},
-		})
-		require.NoError(t, errd)
-		s.Client.Close()
 	})
 }
 
-func Test_Updates_11(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(11)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
+func Test_Updates_ConcurrentAwaitAndResolve(t *testing.T) {
+	cases := []struct {
+		name  string
+		value func(i int) string
+	}{
+		{
+			name:  "same value for all keys",
+			value: func(int) string { return "resolved" },
 		},
-		awaitsUpdateGreetWF)
-
-	require.NoError(t, err)
-
-	for i := 0; i < 5; i++ {
-		go func(i int) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-
-			handle, err2 := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
-				RunID:        w.GetRunID(),
-				WorkflowID:   w.GetID(),
-				UpdateName:   awaitM,
-				Args:         []any{fmt.Sprintf("key-%d", i)},
-				WaitForStage: client.WorkflowUpdateStageAccepted,
-			})
-			require.NoError(t, err2)
-
-			var result any
-			err2 = handle.Get(context.Background(), &result)
-			require.NoError(t, err2)
-			require.Equal(t, "resolved", result.(string))
-			wg.Done()
-		}(i)
-	}
-
-	time.Sleep(time.Second * 5)
-
-	for i := 0; i < 5; i++ {
-		go func(i int) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-
-			handle, err2 := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
-				RunID:        w.GetRunID(),
-				WorkflowID:   w.GetID(),
-				UpdateName:   resolveValueM,
-				Args:         []any{fmt.Sprintf("key-%d", i), "resolved"},
-				WaitForStage: client.WorkflowUpdateStageAccepted,
-			})
-			require.NoError(t, err2)
-
-			var result any
-			err2 = handle.Get(context.Background(), &result)
-			require.NoError(t, err2)
-			require.Equal(t, "resolved", result.(string))
-			wg.Done()
-		}(i)
-	}
-
-	time.Sleep(time.Second * 3)
-
-	err = s.Client.SignalWorkflow(context.Background(), w.GetID(), w.GetRunID(), exitSig, nil)
-	require.NoError(t, err)
-
-	time.Sleep(time.Second)
-
-	var wfresult any
-	err = s.Client.GetWorkflow(context.Background(), w.GetID(), w.GetRunID()).Get(context.Background(), &wfresult)
-	require.NoError(t, err)
-	res := map[string]any{"key-0": "resolved", "key-1": "resolved", "key-2": "resolved", "key-3": "resolved", "key-4": "resolved"}
-	require.Equal(t, res, wfresult.(map[string]any))
-
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
-		return event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
-	})
-
-	stopCh <- struct{}{}
-	wg.Wait()
-
-	t.Cleanup(func() {
-		ctxCl, cancelCl := context.WithTimeout(context.Background(), time.Second*10)
-		defer cancelCl()
-		_, errd := s.Client.WorkflowService().DeleteWorkflowExecution(ctxCl, &workflowservice.DeleteWorkflowExecutionRequest{
-			Namespace: "default",
-			WorkflowExecution: &common.WorkflowExecution{
-				WorkflowId: w.GetID(),
-				RunId:      w.GetRunID(),
-			},
-		})
-		require.NoError(t, errd)
-		s.Client.Close()
-	})
-}
-
-func Test_Updates_12(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(11)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
+		{
+			name:  "distinct value per key",
+			value: func(i int) string { return fmt.Sprintf("resolved-%d", i) },
 		},
-		awaitsUpdateGreetWF)
-
-	require.NoError(t, err)
-	time.Sleep(time.Second)
-
-	for i := 0; i < 5; i++ {
-		go func(i int) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-
-			handle, err2 := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
-				RunID:        w.GetRunID(),
-				WorkflowID:   w.GetID(),
-				UpdateName:   awaitM,
-				Args:         []any{fmt.Sprintf("key-%d", i)},
-				WaitForStage: client.WorkflowUpdateStageAccepted,
-			})
-			require.NoError(t, err2)
-
-			var result any
-			err2 = handle.Get(context.Background(), &result)
-			require.NoError(t, err2)
-			require.Equal(t, fmt.Sprintf("resolved-%d", i), result.(string))
-			wg.Done()
-		}(i)
 	}
 
-	time.Sleep(time.Second * 5)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const numKeys = 5
 
-	for i := 0; i < 5; i++ {
-		go func(i int) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 
-			handle, err2 := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
-				RunID:        w.GetRunID(),
-				WorkflowID:   w.GetID(),
-				UpdateName:   resolveValueM,
-				Args:         []any{fmt.Sprintf("key-%d", i), fmt.Sprintf("resolved-%d", i)},
-				WaitForStage: client.WorkflowUpdateStageAccepted,
+			w, err := s.Client.ExecuteWorkflow(
+				ctx,
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				awaitsUpdateGreetWF,
+			)
+			require.NoError(t, err)
+			cleanupWorkflowExecution(t, s, w)
+
+			errCh := make(chan error, numKeys*2)
+			var acceptWG sync.WaitGroup
+			var doneWG sync.WaitGroup
+
+			acceptWG.Add(numKeys)
+			for i := range numKeys {
+				key := fmt.Sprintf("key-%d", i)
+				want := tc.value(i)
+				doneWG.Go(func() {
+					handle, err2 := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+						RunID:        w.GetRunID(),
+						WorkflowID:   w.GetID(),
+						UpdateName:   awaitM,
+						Args:         []any{key},
+						WaitForStage: client.WorkflowUpdateStageAccepted,
+					})
+					acceptWG.Done()
+					if err2 != nil {
+						errCh <- fmt.Errorf("await %s failed: %w", key, err2)
+						return
+					}
+
+					var result string
+					if err2 = handle.Get(ctx, &result); err2 != nil {
+						errCh <- fmt.Errorf("await %s get failed: %w", key, err2)
+						return
+					}
+					if result != want {
+						errCh <- fmt.Errorf("await %s: got %q, want %q", key, result, want)
+					}
+				})
+			}
+
+			// Wait until every await update is accepted before sending resolveValue updates.
+			acceptWG.Wait()
+
+			for i := range numKeys {
+				key := fmt.Sprintf("key-%d", i)
+				want := tc.value(i)
+				doneWG.Go(func() {
+					handle, err2 := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+						RunID:        w.GetRunID(),
+						WorkflowID:   w.GetID(),
+						UpdateName:   resolveValueM,
+						Args:         []any{key, want},
+						WaitForStage: client.WorkflowUpdateStageAccepted,
+					})
+					if err2 != nil {
+						errCh <- fmt.Errorf("resolve %s failed: %w", key, err2)
+						return
+					}
+
+					var result string
+					if err2 = handle.Get(ctx, &result); err2 != nil {
+						errCh <- fmt.Errorf("resolve %s get failed: %w", key, err2)
+						return
+					}
+					if result != want {
+						errCh <- fmt.Errorf("resolve %s: got %q, want %q", key, result, want)
+					}
+				})
+			}
+
+			doneWG.Wait()
+			close(errCh)
+			for updateErr := range errCh {
+				require.NoError(t, updateErr)
+			}
+
+			require.NoError(t, s.Client.SignalWorkflow(ctx, w.GetID(), w.GetRunID(), exitSig, nil))
+
+			var wfResult map[string]any
+			require.NoError(t, w.Get(ctx, &wfResult))
+
+			wantMap := make(map[string]any, numKeys)
+			for i := range numKeys {
+				wantMap[fmt.Sprintf("key-%d", i)] = tc.value(i)
+			}
+			require.Equal(t, wantMap, wfResult)
+
+			s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
+				return event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
 			})
-			require.NoError(t, err2)
-
-			var result any
-			err2 = handle.Get(context.Background(), &result)
-			require.NoError(t, err2)
-			require.Equal(t, fmt.Sprintf("resolved-%d", i), result.(string))
-			wg.Done()
-		}(i)
-	}
-
-	time.Sleep(time.Second * 3)
-
-	err = s.Client.SignalWorkflow(context.Background(), w.GetID(), w.GetRunID(), exitSig, nil)
-	require.NoError(t, err)
-	time.Sleep(time.Second * 5)
-
-	var wfresult any
-	err = s.Client.GetWorkflow(context.Background(), w.GetID(), w.GetRunID()).Get(context.Background(), &wfresult)
-	require.NoError(t, err)
-	res := map[string]any{"key-0": "resolved-0", "key-1": "resolved-1", "key-2": "resolved-2", "key-3": "resolved-3", "key-4": "resolved-4"}
-	require.Equal(t, res, wfresult.(map[string]any))
-
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
-		return event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
-	})
-
-	stopCh <- struct{}{}
-
-	wg.Wait()
-
-	t.Cleanup(func() {
-		_, errd := s.Client.WorkflowService().DeleteWorkflowExecution(context.Background(), &workflowservice.DeleteWorkflowExecutionRequest{
-			Namespace: "default",
-			WorkflowExecution: &common.WorkflowExecution{
-				WorkflowId: w.GetID(),
-				RunId:      w.GetRunID(),
-			},
 		})
-		require.NoError(t, errd)
-		s.Client.Close()
-	})
+	}
 }

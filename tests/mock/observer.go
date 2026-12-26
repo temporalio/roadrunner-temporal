@@ -3,6 +3,7 @@ package mocklogger
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -23,8 +24,7 @@ type ObservedLogs struct {
 // All returns a copy of all the observed logs.
 func (o *ObservedLogs) All() []LoggedEntry {
 	o.mu.RLock()
-	ret := make([]LoggedEntry, len(o.logs))
-	copy(ret, o.logs)
+	ret := slices.Clone(o.logs)
 	o.mu.RUnlock()
 	return ret
 }

@@ -2,8 +2,7 @@ package updates
 
 import (
 	"context"
-	"path"
-	"sync"
+	"path/filepath"
 	"testing"
 	"tests/helpers"
 	"time"
@@ -16,23 +15,17 @@ import (
 )
 
 func TestUpdatesReplay(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		updateGreetWF)
-
+		ctx,
+		client.StartWorkflowOptions{TaskQueue: "default"},
+		updateGreetWF,
+	)
 	require.NoError(t, err)
-	time.Sleep(time.Second)
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
 
 	handle, err := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 		RunID:        w.GetRunID(),
@@ -43,32 +36,22 @@ func TestUpdatesReplay(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	var result any
+	var result string
+	require.NoError(t, handle.Get(ctx, &result))
+	require.Equal(t, "Hello, John Doe!", result)
 
-	err = handle.Get(context.Background(), &result)
-	require.NoError(t, err)
-	require.Equal(t, "Hello, John Doe!", result.(string))
+	require.NoError(t, s.Client.SignalWorkflow(ctx, w.GetID(), w.GetRunID(), exitSig, nil))
+	require.NoError(t, w.Get(ctx, nil))
 
-	err = s.Client.SignalWorkflow(context.Background(), w.GetID(), w.GetRunID(), exitSig, nil)
-	require.NoError(t, err)
-
-	time.Sleep(time.Second)
-
-	s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
+	s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
 		return event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
 	})
 
-	we, err := s.Client.DescribeWorkflowExecution(context.Background(), w.GetID(), w.GetRunID())
-	assert.NoError(t, err)
-	assert.Equal(t, "Completed", we.WorkflowExecutionInfo.Status.String())
+	we, err := s.Client.DescribeWorkflow(ctx, w.GetID(), w.GetRunID())
+	require.NoError(t, err)
+	assert.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, we.Status)
 
-	time.Sleep(time.Second)
-	tmp := path.Join(t.TempDir(), "replay.json")
-
+	tmp := filepath.Join(t.TempDir(), "replay.json")
 	t.Run("downloadWFHistory", helpers.DownloadWFHistory("127.0.0.1:6001", w.GetID(), w.GetRunID(), updateGreetWF, tmp))
 	t.Run("replayFromJSON", helpers.ReplayFromJSON("127.0.0.1:6001", tmp, updateGreetWF))
-
-	stopCh <- struct{}{}
-	wg.Wait()
-	time.Sleep(time.Second)
 }

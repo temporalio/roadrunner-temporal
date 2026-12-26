@@ -11,80 +11,75 @@ import (
 	protoApi "github.com/roadrunner-server/api-go/v6/temporal/v1"
 	goridgeRpc "github.com/roadrunner-server/goridge/v4/pkg/rpc"
 	"github.com/roadrunner-server/pool/v2/state/process"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/common/v1"
 )
 
 const (
-	download string = "temporal.DownloadWorkflowHistory"
-	replay   string = "temporal.ReplayFromJSON"
+	defaultRPCAddress string = "127.0.0.1:6001"
+	download          string = "temporal.DownloadWorkflowHistory"
+	replay            string = "temporal.ReplayFromJSON"
 )
 
-func GetWorkers(t *testing.T) []process.State {
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.1:6001")
-	assert.NoError(t, err)
+func callRPC(t *testing.T, address, method string, in, out any) {
+	t.Helper()
+
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", address)
+	require.NoError(t, err)
+
 	c := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
-	// WorkerList contains list of workers.
+	defer func() {
+		_ = c.Close()
+	}()
+
+	require.NoError(t, c.Call(method, in, out))
+}
+
+// GetWorkers queries informer.Workers for the temporal plugin.
+func GetWorkers(t *testing.T) []process.State {
+	t.Helper()
+
 	list := struct {
-		// Workers is list of workers.
 		Workers []process.State `json:"workers"`
 	}{}
 
-	err = c.Call("informer.Workers", "temporal", &list)
-	assert.NoError(t, err)
-	assert.Len(t, list.Workers, 5)
-
+	callRPC(t, defaultRPCAddress, "informer.Workers", "temporal", &list)
 	return list.Workers
 }
 
+// ResetWorkers triggers resetter.Reset for the temporal plugin.
 func ResetWorkers(t *testing.T) {
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.1:6001")
-	assert.NoError(t, err)
-	c := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
+	t.Helper()
 
 	var ret bool
-	err = c.Call("resetter.Reset", "temporal", &ret)
-	assert.NoError(t, err)
+	callRPC(t, defaultRPCAddress, "resetter.Reset", "temporal", &ret)
 	require.True(t, ret)
 }
 
+// GetActivities queries temporal.GetActivityNames over RPC.
 func GetActivities(t *testing.T) []string {
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.1:6001")
-	assert.NoError(t, err)
-	c := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
+	t.Helper()
 
 	res := make([]string, 0, 10)
-
-	err = c.Call("temporal.GetActivityNames", true, &res)
-	assert.NoError(t, err)
-
+	callRPC(t, defaultRPCAddress, "temporal.GetActivityNames", true, &res)
 	return res
 }
 
+// GetWorkflows queries temporal.GetWorkflowNames over RPC.
 func GetWorkflows(t *testing.T) []string {
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.1:6001")
-	assert.NoError(t, err)
-	c := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
+	t.Helper()
 
 	res := make([]string, 0, 10)
-
-	err = c.Call("temporal.GetWorkflowNames", true, &res)
-	assert.NoError(t, err)
-
+	callRPC(t, defaultRPCAddress, "temporal.GetWorkflowNames", true, &res)
 	return res
 }
 
+// GetNexusServices queries temporal.GetNexusServiceNames over RPC.
 func GetNexusServices(t *testing.T) []string {
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.1:6001")
-	assert.NoError(t, err)
-	c := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
+	t.Helper()
 
 	var res []string
-
-	err = c.Call("temporal.GetNexusServiceNames", true, &res)
-	assert.NoError(t, err)
-
+	callRPC(t, defaultRPCAddress, "temporal.GetNexusServiceNames", true, &res)
 	return res
 }
 
@@ -94,7 +89,9 @@ func GetStatsd(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+	}()
 
 	_, err = conn.Write([]byte("counters"))
 	if err != nil {
@@ -106,12 +103,9 @@ func GetStatsd(ctx context.Context) (string, error) {
 	return string(d), nil
 }
 
+// DownloadWFHistory returns a subtest function that downloads workflow history to path over RPC.
 func DownloadWFHistory(address, wid, rid, wname, path string) func(t *testing.T) {
 	return func(t *testing.T) {
-		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", address)
-		require.NoError(t, err)
-		client := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
-
 		req := &protoApi.ReplayRequest{
 			SavePath: path,
 			WorkflowType: &common.WorkflowType{
@@ -123,18 +117,14 @@ func DownloadWFHistory(address, wid, rid, wname, path string) func(t *testing.T)
 			},
 		}
 		resp := &protoApi.ReplayResponse{}
-		err = client.Call(download, req, resp)
-		require.NoError(t, err)
+		callRPC(t, address, download, req, resp)
 		require.Zero(t, resp.GetStatus().GetCode(), resp.GetStatus().GetMessage())
 	}
 }
 
+// ReplayFromJSON returns a subtest function that replays a saved workflow history JSON file over RPC.
 func ReplayFromJSON(address, path, wname string) func(t *testing.T) {
 	return func(t *testing.T) {
-		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", address)
-		require.NoError(t, err)
-		client := rpc.NewClientWithCodec(goridgeRpc.NewClientCodec(conn))
-
 		req := &protoApi.ReplayRequest{
 			SavePath: path,
 			WorkflowType: &common.WorkflowType{
@@ -142,8 +132,7 @@ func ReplayFromJSON(address, path, wname string) func(t *testing.T) {
 			},
 		}
 		resp := &protoApi.ReplayResponse{}
-		err = client.Call(replay, req, resp)
-		require.NoError(t, err)
+		callRPC(t, address, replay, req, resp)
 		require.Zero(t, resp.GetStatus().GetCode(), resp.GetStatus().GetMessage())
 	}
 }
