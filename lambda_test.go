@@ -3,11 +3,17 @@ package rrtemporal
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderr "errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/roadrunner-server/events"
@@ -340,18 +346,6 @@ func TestHandleInvocation(t *testing.T) {
 			},
 			err: "context canceled",
 		},
-		{
-			name: "context canceled during active wait wakes immediately and returns error",
-			makeCtx: func(t *testing.T) context.Context {
-				ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(cfg.Lambda.ShutdownBuffer+30*time.Second))
-				go func() {
-					time.Sleep(50 * time.Millisecond)
-					cancel()
-				}()
-				return ctx
-			},
-			err: "context canceled",
-		},
 	}
 
 	for _, tc := range cases {
@@ -371,6 +365,29 @@ func TestHandleInvocation(t *testing.T) {
 			assert.Less(t, time.Since(started), 2*time.Second)
 		})
 	}
+
+	t.Run("context canceled during active wait wakes immediately and returns error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := &Plugin{
+				config:   cfg,
+				log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+				temporal: &temporal{},
+			}
+
+			ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(cfg.Lambda.ShutdownBuffer+30*time.Second))
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				cancel()
+			}()
+
+			started := time.Now()
+			err := p.handleInvocation(ctx)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "context canceled")
+			assert.Equal(t, 50*time.Millisecond, time.Since(started))
+		})
+	})
 }
 
 func TestHandleInvocation_SerializesConcurrentCalls(t *testing.T) {
@@ -433,7 +450,7 @@ func TestHandleWorkerStoppedEvent_Lambda(t *testing.T) {
 		expectLog     string
 	}{
 		{
-			name:          "workflow worker stopped during invocation keeps active workers polling",
+			name:          "workflow worker stopped during invocation stops active workers before purging sticky cache",
 			wwPID:         1234,
 			message:       "process exited, pid: 1234",
 			activeWorkers: true,
@@ -476,14 +493,158 @@ func TestHandleWorkerStoppedEvent_Lambda(t *testing.T) {
 			ev := events.NewEvent(events.EventWorkerStopped, pluginName, tc.message)
 			require.NoError(t, p.handleWorkerStoppedEvent(ev))
 
-			if tc.activeWorkers {
+			switch {
+			case tc.activeWorkers && tc.message == "process exited, pid: 1234":
+				assert.Equal(t, int32(1), active.stopped.Load())
+			case tc.activeWorkers:
 				assert.Equal(t, int32(0), active.stopped.Load())
 				assert.Len(t, p.temporal.workers, 1)
-			} else {
+			default:
 				assert.Nil(t, p.temporal.workers)
 			}
 
 			assert.Contains(t, logs.String(), tc.expectLog)
 		})
+	}
+}
+
+func TestServeLambda_CancelableRuntimeAPI(t *testing.T) {
+	cfg := &Config{
+		Lambda: Lambda{
+			GracefulTimeout: 50 * time.Millisecond,
+			ShutdownBuffer:  100 * time.Millisecond,
+		},
+	}
+	require.NoError(t, cfg.InitDefault())
+
+	type invokeReq struct {
+		id       string
+		deadline string
+	}
+	type invokeResp struct {
+		failed bool
+		id     string
+		body   string
+	}
+
+	nextCh := make(chan invokeReq)
+	respCh := make(chan invokeResp, 4)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /2018-06-01/runtime/invocation/next", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case inv := <-nextCh:
+			w.Header().Set(lambdaHeaderRequestID, inv.id)
+			if inv.deadline != "" {
+				w.Header().Set(lambdaHeaderDeadlineMS, inv.deadline)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("POST /2018-06-01/runtime/invocation/{id}/response", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusAccepted)
+		respCh <- invokeResp{failed: false, id: r.PathValue("id"), body: string(body)}
+	})
+	mux.HandleFunc("POST /2018-06-01/runtime/invocation/{id}/error", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusAccepted)
+		respCh <- invokeResp{failed: true, id: r.PathValue("id"), body: string(body)}
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	p := &Plugin{
+		config:   cfg,
+		log:      slog.New(slog.DiscardHandler),
+		temporal: &temporal{},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+
+	go p.serveLambda(ctx, strings.TrimPrefix(srv.URL, "http://"), errCh, done)
+
+	// 1. Insufficient budget posts /error and keeps polling.
+	nextCh <- invokeReq{
+		id:       "req-short",
+		deadline: fmt.Sprintf("%d", time.Now().Add(500*time.Millisecond).UnixMilli()),
+	}
+	res := <-respCh
+	require.True(t, res.failed)
+	assert.Equal(t, "req-short", res.id)
+	var errBody lambdaErrorBody
+	require.NoError(t, json.Unmarshal([]byte(res.body), &errBody))
+	assert.Contains(t, errBody.Message, "insufficient invocation time")
+
+	// 2. Invalid deadline header posts /error and keeps polling.
+	nextCh <- invokeReq{
+		id:       "req-bad-deadline",
+		deadline: "not-a-timestamp",
+	}
+	res = <-respCh
+	require.True(t, res.failed)
+	assert.Equal(t, "req-bad-deadline", res.id)
+	assert.Contains(t, res.body, "failed to parse deadline")
+
+	// 3. Valid invocation completes and posts /response.
+	nextCh <- invokeReq{
+		id:       "req-ok",
+		deadline: fmt.Sprintf("%d", time.Now().Add(1150*time.Millisecond).UnixMilli()),
+	}
+	res = <-respCh
+	require.False(t, res.failed)
+	assert.Equal(t, "req-ok", res.id)
+	assert.Equal(t, "null", res.body)
+
+	// 4. Canceling ctx while idle on /next exits cleanly without reporting an error.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "serveLambda did not stop after context cancellation")
+	}
+
+	select {
+	case err := <-errCh:
+		require.FailNow(t, "unexpected error on errCh after clean cancellation", err.Error())
+	default:
+	}
+}
+
+func TestServeLambda_ReportsRuntimeAPIError(t *testing.T) {
+	cfg := &Config{}
+	require.NoError(t, cfg.InitDefault())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	p := &Plugin{
+		config:   cfg,
+		log:      slog.New(slog.DiscardHandler),
+		temporal: &temporal{},
+	}
+
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go p.serveLambda(t.Context(), strings.TrimPrefix(srv.URL, "http://"), errCh, done)
+
+	select {
+	case err := <-errCh:
+		require.ErrorContains(t, err, "status 500")
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "serveLambda did not report Runtime API error on errCh")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "serveLambda did not exit after Runtime API error")
 	}
 }

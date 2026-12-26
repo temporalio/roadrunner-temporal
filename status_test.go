@@ -119,7 +119,7 @@ func newStatusTestPool(t *testing.T, state int64) *static_pool.Pool {
 	factory := &statusTestFactory{state: state}
 
 	sp, err := static_pool.NewPool(
-		context.Background(),
+		t.Context(),
 		func([]string) *exec.Cmd { return exec.CommandContext(t.Context(), os.Args[0]) }, //nolint:gosec // Re-executes the test binary helper.
 		factory,
 		&pool.Config{
@@ -131,7 +131,7 @@ func newStatusTestPool(t *testing.T, state int64) *static_pool.Pool {
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
-		sp.Destroy(context.Background())
+		sp.Destroy(t.Context())
 		factory.cleanup()
 	})
 

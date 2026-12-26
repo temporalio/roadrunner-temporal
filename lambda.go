@@ -1,12 +1,18 @@
 package rrtemporal
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
-	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/roadrunner-server/errors"
 	"github.com/temporalio/roadrunner-temporal/v6/aggregatedpool"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
@@ -14,17 +20,205 @@ import (
 )
 
 const (
-	lambdaRuntimeAPIEnv = "AWS_LAMBDA_RUNTIME_API"
-	minimumRunTime      = time.Second
+	lambdaRuntimeAPIEnv      = "AWS_LAMBDA_RUNTIME_API"
+	lambdaAPIVersion         = "2018-06-01"
+	lambdaHeaderRequestID    = "Lambda-Runtime-Aws-Request-Id"
+	lambdaHeaderDeadlineMS   = "Lambda-Runtime-Deadline-Ms"
+	lambdaHeaderErrorType    = "Lambda-Runtime-Function-Error-Type"
+	lambdaContentTypeJSON    = "application/json"
+	lambdaErrorTypeUnhandled = "Unhandled"
+	lambdaPostTimeout        = 10 * time.Second
+	minimumRunTime           = time.Second
 )
 
-func (p *Plugin) serveLambda(ctx context.Context) {
+type lambdaRuntimeClient struct {
+	baseURL    string
+	httpClient *http.Client
+}
+
+type lambdaInvocation struct {
+	requestID  string
+	deadlineMS string
+}
+
+type lambdaErrorBody struct {
+	Message string `json:"errorMessage"`
+	Type    string `json:"errorType"`
+}
+
+func newLambdaRuntimeClient(address string) *lambdaRuntimeClient {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Bypass HTTP_PROXY so link-local Lambda Runtime API requests stay direct.
+	transport.Proxy = nil
+
+	return &lambdaRuntimeClient{
+		baseURL: "http://" + address + "/" + lambdaAPIVersion + "/runtime/invocation/",
+		httpClient: &http.Client{
+			Timeout:   0,
+			Transport: transport,
+		},
+	}
+}
+
+func (c *lambdaRuntimeClient) next(ctx context.Context) (*lambdaInvocation, error) {
+	endpoint := c.baseURL + "next"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil) //nolint:gosec // Requests the local AWS_LAMBDA_RUNTIME_API endpoint configured by Lambda.
+	if err != nil {
+		return nil, fmt.Errorf("construct lambda next request: %w", err)
+	}
+
+	resp, err := c.httpClient.Do(req) //nolint:gosec // Requests the local AWS_LAMBDA_RUNTIME_API endpoint configured by Lambda.
+	if err != nil {
+		return nil, fmt.Errorf("poll lambda next invocation: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("lambda next returned status %d", resp.StatusCode)
+	}
+
+	requestID := resp.Header.Get(lambdaHeaderRequestID)
+	if requestID == "" {
+		return nil, errors.Str("lambda next response missing request ID header")
+	}
+
+	return &lambdaInvocation{
+		requestID:  requestID,
+		deadlineMS: resp.Header.Get(lambdaHeaderDeadlineMS),
+	}, nil
+}
+
+func (c *lambdaRuntimeClient) respond(ctx context.Context, requestID string) error {
+	return c.post(ctx, c.baseURL+url.PathEscape(requestID)+"/response", []byte("null"), "")
+}
+
+func (c *lambdaRuntimeClient) reportError(ctx context.Context, requestID string, invokeErr error) error {
+	payload, err := json.Marshal(lambdaErrorBody{
+		Message: invokeErr.Error(),
+		Type:    "errorString",
+	})
+	if err != nil {
+		return fmt.Errorf("marshal lambda error response: %w", err)
+	}
+
+	return c.post(ctx, c.baseURL+url.PathEscape(requestID)+"/error", payload, lambdaErrorTypeUnhandled)
+}
+
+func (c *lambdaRuntimeClient) post(ctx context.Context, endpoint string, body []byte, errorType string) error {
+	postCtx, cancel := context.WithTimeout(ctx, lambdaPostTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, endpoint, bytes.NewReader(body)) //nolint:gosec // Posts to the local AWS_LAMBDA_RUNTIME_API endpoint configured by Lambda.
+	if err != nil {
+		return fmt.Errorf("construct lambda post request: %w", err)
+	}
+	req.Header.Set("Content-Type", lambdaContentTypeJSON)
+	if errorType != "" {
+		req.Header.Set(lambdaHeaderErrorType, errorType)
+	}
+
+	resp, err := c.httpClient.Do(req) //nolint:gosec // Posts to the local AWS_LAMBDA_RUNTIME_API endpoint configured by Lambda.
+	if err != nil {
+		return fmt.Errorf("post to lambda runtime API %s: %w", endpoint, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusAccepted {
+		return fmt.Errorf("lambda runtime API %s returned status %d", endpoint, resp.StatusCode)
+	}
+
+	return nil
+}
+
+func (p *Plugin) serveLambda(ctx context.Context, runtimeAPI string, errCh chan<- error, done chan struct{}) {
+	defer close(done)
+
 	p.log.Info("serving the lambda runtime api",
 		"shutdown_buffer", p.config.Lambda.ShutdownBuffer.String(),
 		"graceful_timeout", p.config.Lambda.GracefulTimeout.String(),
 	)
 
-	lambda.StartWithOptions(p.handleInvocation, lambda.WithContext(ctx))
+	if err := p.runLambdaLoop(ctx, runtimeAPI); err != nil && ctx.Err() == nil {
+		p.log.Error("lambda runtime API loop failed", "error", err)
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+}
+
+func (p *Plugin) runLambdaLoop(ctx context.Context, runtimeAPI string) error {
+	client := newLambdaRuntimeClient(runtimeAPI)
+
+	for {
+		inv, err := client.next(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+
+			return err
+		}
+
+		deadlineMS, parseErr := strconv.ParseInt(inv.deadlineMS, 10, 64)
+		if parseErr != nil {
+			if err := client.reportError(ctx, inv.requestID, fmt.Errorf("failed to parse deadline: %w", parseErr)); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+
+				return err
+			}
+			continue
+		}
+
+		invokeCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(deadlineMS))
+		invokeErr, panicked := p.invokeWithRecovery(invokeCtx)
+		cancel()
+
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		if invokeErr != nil {
+			if err := client.reportError(ctx, inv.requestID, invokeErr); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+
+				return err
+			}
+			if panicked {
+				return invokeErr
+			}
+			continue
+		}
+
+		if err := client.respond(ctx, inv.requestID); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+
+			return err
+		}
+	}
+}
+
+func (p *Plugin) invokeWithRecovery(ctx context.Context) (err error, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			err = fmt.Errorf("lambda invocation panicked: %v", r)
+		}
+	}()
+
+	return p.handleInvocation(ctx), false
 }
 
 func (p *Plugin) handleInvocation(ctx context.Context) error {
@@ -93,7 +287,8 @@ func (p *Plugin) startInvocation() error {
 		return errors.Str("plugin is stopped")
 	}
 
-	if err := p.startTemporalWorkersLocked(p.config.Lambda.GracefulTimeout); err != nil {
+	wi := cloneWorkerInfo(p.temporal.workerInfo, p.config.Lambda.GracefulTimeout, p.log)
+	if err := p.startTemporalWorkersLocked(wi); err != nil {
 		return err
 	}
 
@@ -112,14 +307,14 @@ func (p *Plugin) stopInvocation() bool {
 	return p.stopped
 }
 
-// startTemporalWorkersLocked creates and starts Lambda-scoped Temporal workers.
+// startTemporalWorkersLocked builds and starts Temporal workers from wi.
 // The caller must hold p.mu.
-func (p *Plugin) startTemporalWorkersLocked(graceful time.Duration) error {
+func (p *Plugin) startTemporalWorkersLocked(wi []*internal.WorkerInfo) error {
 	workers, err := aggregatedpool.TemporalWorkers(
 		p.getWfDef(),
 		p.getActDef(),
 		aggregatedpool.NewNexusHandler(p.codec, p.actP, p.log, p.config.Namespace),
-		cloneWorkerInfo(p.temporal.workerInfo, graceful, p.log),
+		wi,
 		p.log,
 		p.temporal.client,
 		p.temporal.interceptors,

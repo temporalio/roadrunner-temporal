@@ -18,8 +18,7 @@ func WorkerInfo(c api.Codec, p api.Pool, rrVersion string, wwPID int) ([]*intern
 	err := c.Encode(&internal.Context{}, pl, &internal.Message{ID: 0, Command: internal.GetWorkerInfo{
 		RRVersion: rrVersion,
 		WWPID:     wwPID,
-	}},
-	)
+	}})
 	if err != nil {
 		return nil, errors.E(op, err)
 	}
@@ -34,17 +33,22 @@ func WorkerInfo(c api.Codec, p api.Pool, rrVersion string, wwPID int) ([]*intern
 
 	var r *payload.Payload
 	select {
-	case pld := <-resp:
+	case pld, ok := <-resp:
+		if !ok || pld == nil {
+			return nil, errors.E(op, errors.Str("worker empty response"))
+		}
 		if pld.Error() != nil {
 			return nil, errors.E(op, pld.Error())
 		}
-		// streaming is not supported
+		if pld.Payload() == nil {
+			return nil, errors.E(op, errors.Str("worker empty response"))
+		}
+		// Streaming is not supported for worker info responses.
 		if pld.Payload().Flags&frame.STREAM != 0 {
 			ch <- struct{}{}
 			return nil, errors.E(op, errors.Str("streaming is not supported"))
 		}
 
-		// assign the payload
 		r = pld.Payload()
 	default:
 		return nil, errors.E(op, errors.Str("worker empty response"))
@@ -63,7 +67,7 @@ func WorkflowsInfo(wi []*internal.WorkerInfo) map[string]*internal.WorkflowInfo 
 	workflowInfo := make(map[string]*internal.WorkflowInfo)
 
 	for i := range wi {
-		for j := 0; j < len(wi[i].Workflows); j++ {
+		for j := range len(wi[i].Workflows) {
 			workflowInfo[wi[i].Workflows[j].Name] = &wi[i].Workflows[j]
 		}
 	}
@@ -75,7 +79,7 @@ func ActivitiesInfo(wi []*internal.WorkerInfo) map[string]*internal.ActivityInfo
 	activitiesInfo := make(map[string]*internal.ActivityInfo)
 
 	for i := range wi {
-		for j := 0; j < len(wi[i].Activities); j++ {
+		for j := range len(wi[i].Activities) {
 			activitiesInfo[wi[i].Activities[j].Name] = &wi[i].Activities[j]
 		}
 	}

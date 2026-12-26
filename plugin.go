@@ -5,15 +5,13 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"log/slog"
-	"os"
 
 	"github.com/roadrunner-server/endure/v2/dep"
 	"github.com/roadrunner-server/errors"
@@ -35,25 +33,27 @@ const (
 	pluginName string = "temporal"
 	metricsKey string = "temporal.metrics"
 
-	// RrMode env variable key
+	// RrMode env variable key.
 	RrMode string = "RR_MODE"
-	// RrCodec env variable key
+	// RrCodec env variable key.
 	RrCodec string = "RR_CODEC"
-	// RrCodecVal - codec name should be in sync with the PHP-SDK
+	// RrCodecVal must stay in sync with the PHP SDK.
 	RrCodecVal string = "protobuf"
 
-	// temporal, sync with https://github.com/temporalio/sdk-go/blob/master/internal/internal_utils.go#L44
+	// Keep header names aligned with go.temporal.io/sdk/internal/internal_utils.go.
 	clientNameHeaderName    = "client-name"
 	clientNameHeaderValue   = "temporal-php-2"
 	clientVersionHeaderName = "client-version"
 	clientBaselineVersion   = "2.5.0"
+
+	defaultResetTimeout = 30 * time.Second
 )
 
 type Logger interface {
 	NamedLogger(name string) *slog.Logger
 }
 
-// temporal structure contains temporal specific structures
+// temporal holds Temporal client, worker, and plugin extension state.
 type temporal struct {
 	rrActivityDef atomic.Pointer[aggregatedpool.Activity]
 	rrWorkflowDef atomic.Pointer[aggregatedpool.Workflow]
@@ -69,6 +69,7 @@ type temporal struct {
 
 	interceptors   map[string]api.Interceptor
 	dataConverters map[string]converter.PayloadConverter
+	dataConverter  converter.DataConverter
 
 	storageDrivers  map[string]api.StorageDriver
 	externalStorage converter.ExternalStorage
@@ -84,7 +85,7 @@ type Plugin struct {
 	codec         *proto.Codec
 	actP          *static_pool.Pool
 	wfP           *static_pool.Pool
-	// updated from the PHP SDK
+	// apiKey is updated from the PHP SDK.
 	apiKey atomic.Pointer[string]
 
 	id        string
@@ -98,6 +99,7 @@ type Plugin struct {
 
 	lambdaMode   bool
 	lambdaCancel atomic.Pointer[context.CancelFunc]
+	lambdaDone   chan struct{}
 	invocationMu sync.Mutex
 	stopped      bool
 	inInvocation bool
@@ -115,10 +117,7 @@ func (p *Plugin) Init(cfg api.Configurer, log Logger, server api.Server) error {
 		return errors.E(op, err)
 	}
 
-	/*
-		Parse metrics configuration
-		default (no BC): prometheus
-	*/
+	// Parse legacy flat metrics keys while keeping prometheus as the default driver.
 	if p.config.Metrics != nil {
 		switch p.config.Metrics.Driver {
 		case driverStatsd:
@@ -135,22 +134,17 @@ func (p *Plugin) Init(cfg api.Configurer, log Logger, server api.Server) error {
 	if err != nil {
 		return errors.E(op, err)
 	}
-	// init temporal section
+
 	p.temporal = &temporal{}
-	// CONFIG INIT END -----
-
 	p.log = log.NamedLogger(pluginName)
-
 	p.server = server
 	p.rrVersion = cfg.RRVersion()
 
-	// events
 	p.events = make(chan events.Event, 1)
 	p.eventBus, p.id = events.NewEventBus()
-	p.stopCh = make(chan struct{}, 1)
+	p.stopCh = make(chan struct{})
 	p.statsExporter = newStatsExporter(p)
 
-	// initialize TLS
 	if p.config.TLS != nil {
 		p.temporal.tlsCfg, err = initTLS(p.config)
 		if err != nil {
@@ -158,7 +152,6 @@ func (p *Plugin) Init(cfg api.Configurer, log Logger, server api.Server) error {
 		}
 	}
 
-	// here we need to check
 	if p.config.Metrics != nil {
 		p.temporal.mh, p.temporal.tallyCloser, err = initMetrics(p.config, p.log)
 		if err != nil {
@@ -187,16 +180,18 @@ func (p *Plugin) Serve() chan error {
 		return errCh
 	}
 
-	p.lambdaMode = os.Getenv(lambdaRuntimeAPIEnv) != ""
+	runtimeAPI := os.Getenv(lambdaRuntimeAPIEnv)
+	p.lambdaMode = runtimeAPI != ""
 
-	err = p.initPool()
+	err = p.eventBus.SubscribeP(p.id, fmt.Sprintf("*.%s", events.EventWorkerStopped.String()), p.events)
 	if err != nil {
 		errCh <- errors.E(op, err)
 		return errCh
 	}
 
-	err = p.eventBus.SubscribeP(p.id, fmt.Sprintf("*.%s", events.EventWorkerStopped.String()), p.events)
+	err = p.initPool()
 	if err != nil {
+		p.eventBus.Unsubscribe(p.id)
 		errCh <- errors.E(op, err)
 		return errCh
 	}
@@ -205,20 +200,27 @@ func (p *Plugin) Serve() chan error {
 		p.log.Info("lambda runtime detected, cycling workers per invocation")
 		lambdaCtx, cancel := context.WithCancel(context.Background())
 		p.lambdaCancel.Store(new(cancel))
+		lambdaDone := make(chan struct{})
+		p.lambdaDone = lambdaDone
 
-		go p.serveLambda(lambdaCtx)
+		go p.serveLambda(lambdaCtx, runtimeAPI, errCh, lambdaDone)
 	}
 
+	stopCh := p.stopCh
+	eventsCh := p.events
 	go func() {
 		for {
 			select {
-			case ev := <-p.events:
+			case ev := <-eventsCh:
 				if err := p.handleWorkerStoppedEvent(ev); err != nil {
-					errCh <- err
+					select {
+					case errCh <- err:
+					default:
+					}
 					return
 				}
 
-			case <-p.stopCh:
+			case <-stopCh:
 				return
 			}
 		}
@@ -231,40 +233,38 @@ func (p *Plugin) Serve() chan error {
 func (p *Plugin) handleWorkerStoppedEvent(ev events.Event) error {
 	const op = errors.Op("temporal_plugin_serve")
 
-	// The pool's worker-watcher already re-allocated a replacement for the
-	// dead worker before emitting this event. Activity workers are stateless
-	// and their tasks are retried by the Temporal server, so the replacement
-	// is enough. Only the stateful workflow worker needs a sticky-cache purge
-	// or full reset.
-	//
-	// The watcher message is "process exited, pid: <PID>". A workflow-worker
-	// death always contains its PID, so it always matches; the only
-	// imperfection is that an activity PID which contains the WF PID as a
-	// substring also matches - a harmless over-reset, never a missed
-	// workflow-worker death.
-	switch strings.Contains(ev.Message(), strconv.FormatInt(p.wwPID.Load(), 10)) {
-	case true:
+	// The pool watcher allocates a replacement before emitting EventWorkerStopped.
+	// Activity workers are stateless, so only workflow worker exits need a sticky-cache
+	// purge or a full pool reset.
+	pid := p.wwPID.Load()
+	if pid > 0 && ev.Message() == "process exited, pid: "+strconv.FormatInt(pid, 10) {
 		if p.lambdaMode {
-			p.handleLambdaWorkflowWorkerStop(ev.Message())
-			return nil
+			return p.handleLambdaWorkflowWorkerStop(ev.Message())
 		}
 
 		p.log.Debug("workflow worker stopped, resetting", "message", ev.Message())
 		if errR := p.Reset(); errR != nil {
-			return errors.E(op, errors.Errorf("error during reset: %#v, event: %s", errR, ev.Message()))
+			return errors.E(op, fmt.Errorf("error during reset (event: %s): %w", ev.Message(), errR))
 		}
-	case false:
-		p.log.Debug("activity worker stopped, replaced by the pool", "message", ev.Message())
+
+		return nil
 	}
+
+	p.log.Debug("activity worker stopped, replaced by the pool", "message", ev.Message())
 
 	return nil
 }
 
-// handleLambdaWorkflowWorkerStop refreshes the tracked workflow worker PID and purges
-// the sticky cache without stopping active Temporal workers during an invocation.
-func (p *Plugin) handleLambdaWorkflowWorkerStop(message string) {
+// handleLambdaWorkflowWorkerStop updates the tracked workflow worker PID, stops active
+// Lambda Temporal workers before purging the sticky cache, and restarts them if an
+// invocation is still active.
+func (p *Plugin) handleLambdaWorkflowWorkerStop(message string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if p.stopped {
+		return nil
+	}
 
 	if p.wfP != nil {
 		if wfWorkers := p.wfP.Workers(); len(wfWorkers) > 0 {
@@ -277,14 +277,22 @@ func (p *Plugin) handleLambdaWorkflowWorkerStop(message string) {
 			"message", message,
 			"pid", p.wwPID.Load(),
 		)
+		p.stopTemporalWorkersLocked()
 		worker.PurgeStickyWorkflowCache()
-		return
+
+		if p.inInvocation && len(p.temporal.workerInfo) > 0 {
+			return p.startTemporalWorkersLocked(cloneWorkerInfo(p.temporal.workerInfo, p.config.Lambda.GracefulTimeout, p.log))
+		}
+
+		return nil
 	}
 
 	p.log.Debug("workflow worker stopped between invocations, updated workflow worker pid",
 		"message", message,
 		"pid", p.wwPID.Load(),
 	)
+
+	return nil
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
@@ -292,47 +300,77 @@ func (p *Plugin) Stop(ctx context.Context) error {
 		(*cancel)()
 	}
 
-	doneCh := make(chan struct{}, 1)
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return nil
+	}
+	p.stopped = true
 
-	go func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-
-		p.stopped = true
-
-		// stop events
+	if p.eventBus != nil {
 		p.eventBus.Unsubscribe(p.id)
-		p.stopCh <- struct{}{}
 		p.eventBus = nil
+	}
+	if p.stopCh != nil {
+		close(p.stopCh)
+		p.stopCh = nil
+	}
 
-		// stop receiving tasks: polling must stop before the pools are destroyed,
-		// otherwise a retiring worker can accept a queued task while the pools are draining
-		p.stopTemporalWorkersLocked()
+	// Detach owned resources under p.mu so shutdown cleanup never mutates p after timeout
+	// and never blocks read-only callers behind worker drain.
+	var (
+		workers     []worker.Worker
+		tallyCloser io.Closer
+		tc          tclient.Client
+	)
+	if p.temporal != nil {
+		workers = p.temporal.workers
+		p.temporal.workers = nil
+		tallyCloser = p.temporal.tallyCloser
+		p.temporal.tallyCloser = nil
+		tc = p.temporal.client
+		p.temporal.client = nil
+	}
+	wfP := p.wfP
+	p.wfP = nil
+	actP := p.actP
+	p.actP = nil
+	lambdaDone := p.lambdaDone
+	p.lambdaDone = nil
+	log := p.log
+	p.mu.Unlock()
 
-		// destroy worker pools
-		// WP
-		if p.wfP != nil {
-			p.wfP.Destroy(ctx)
-		}
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
 
-		// ACT pool
-		if p.actP != nil {
-			p.actP.Destroy(ctx)
-		}
+		// Stop polling before destroying pools so retiring workers cannot accept tasks during drain.
+		stopWorkers(workers)
 
-		// might be nil if the user didn't set the metrics
-		if p.temporal.tallyCloser != nil {
-			if err := p.temporal.tallyCloser.Close(); err != nil {
-				p.log.Error("failed to close tally metrics", "error", err)
+		if lambdaDone != nil {
+			select {
+			case <-lambdaDone:
+			case <-ctx.Done():
 			}
 		}
 
-		// in case if the Serve func was interrupted
-		if p.temporal.client != nil {
-			p.temporal.client.Close()
+		if wfP != nil {
+			wfP.Destroy(ctx)
 		}
 
-		doneCh <- struct{}{}
+		if actP != nil {
+			actP.Destroy(ctx)
+		}
+
+		if tallyCloser != nil {
+			if err := tallyCloser.Close(); err != nil && log != nil {
+				log.Error("failed to close tally metrics", "error", err)
+			}
+		}
+
+		if tc != nil {
+			tc.Close()
+		}
 	}()
 
 	select {
@@ -345,9 +383,8 @@ func (p *Plugin) Stop(ctx context.Context) error {
 
 func (p *Plugin) Workers() []*process.State {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-
 	if p.wfP == nil && p.actP == nil {
+		p.mu.RUnlock()
 		return nil
 	}
 
@@ -358,6 +395,8 @@ func (p *Plugin) Workers() []*process.State {
 	if p.actP != nil {
 		actWorkers = p.actP.Workers()
 	}
+	log := p.log
+	p.mu.RUnlock()
 
 	workers := slices.Concat(wfWorkers, actWorkers)
 	states := make([]*process.State, 0, len(workers))
@@ -365,8 +404,9 @@ func (p *Plugin) Workers() []*process.State {
 	for _, w := range workers {
 		st, err := process.WorkerProcessState(w)
 		if err != nil {
-			// log the error and continue
-			p.log.Error("worker process state error", "error", err)
+			if log != nil {
+				log.Error("worker process state error", "error", err)
+			}
 			continue
 		}
 
@@ -382,17 +422,26 @@ func (p *Plugin) Reset() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.stopped {
+		return errors.E(op, errors.Str("plugin is stopped"))
+	}
+
 	if p.wfP == nil || p.actP == nil {
 		return errors.E(op, errors.Str("worker pool is not initialized"))
 	}
 
 	p.log.Info("reset signal received, resetting activity and workflow worker pools")
 
-	// stop temporal workers
+	// Stop Temporal workers before purging the sticky workflow cache.
 	p.stopTemporalWorkersLocked()
 	worker.PurgeStickyWorkflowCache()
 
-	ctxW, cancelW := context.WithTimeout(context.Background(), time.Second*30)
+	resetTimeout := defaultResetTimeout
+	if p.config != nil && p.config.Activities != nil && p.config.Activities.ResetTimeout > 0 {
+		resetTimeout = p.config.Activities.ResetTimeout
+	}
+
+	ctxW, cancelW := context.WithTimeout(context.Background(), resetTimeout)
 	defer cancelW()
 	errWp := p.wfP.Reset(ctxW)
 	if errWp != nil {
@@ -407,7 +456,7 @@ func (p *Plugin) Reset() error {
 
 	p.wwPID.Store(p.wfP.Workers()[0].Pid())
 
-	ctxA, cancelA := context.WithTimeout(context.Background(), time.Second*30)
+	ctxA, cancelA := context.WithTimeout(context.Background(), resetTimeout)
 	defer cancelA()
 	errAp := p.actP.Reset(ctxA)
 	if errAp != nil {
@@ -415,10 +464,13 @@ func (p *Plugin) Reset() error {
 	}
 	p.log.Info("activity pool restarted")
 
-	// get worker info
 	wi, err := WorkerInfo(p.codec, p.wfP, p.rrVersion, int(p.wwPID.Load()))
 	if err != nil {
 		return err
+	}
+
+	if len(wi) == 0 {
+		return errors.E(op, errors.Str("worker info should contain at least 1 worker"))
 	}
 
 	p.temporal.workerInfo = wi
@@ -431,30 +483,10 @@ func (p *Plugin) Reset() error {
 			return nil
 		}
 
-		return p.startTemporalWorkersLocked(p.config.Lambda.GracefulTimeout)
+		return p.startTemporalWorkersLocked(cloneWorkerInfo(wi, p.config.Lambda.GracefulTimeout, p.log))
 	}
 
-	return p.startWorkers(p.getWfDef(), p.getActDef(), aggregatedpool.NewNexusHandler(p.codec, p.actP, p.log, p.config.Namespace), wi)
-}
-
-// startWorkers creates and starts the Temporal workers from the worker info.
-// The caller must hold p.mu.
-func (p *Plugin) startWorkers(wfDef *aggregatedpool.Workflow, actDef *aggregatedpool.Activity, nexusHandler *aggregatedpool.NexusHandler, wi []*internal.WorkerInfo) error {
-	workers, err := aggregatedpool.TemporalWorkers(wfDef, actDef, nexusHandler, wi, p.log, p.temporal.client, p.temporal.interceptors, p.config.Interceptors)
-	if err != nil {
-		return err
-	}
-
-	if err := startWorkerSlice(workers); err != nil {
-		return err
-	}
-
-	p.temporal.workers = workers
-	p.temporal.activities = ActivitiesInfo(wi)
-	p.temporal.workflows = WorkflowsInfo(wi)
-	p.temporal.nexusServices = NexusServicesInfo(wi)
-
-	return nil
+	return p.startTemporalWorkersLocked(wi)
 }
 
 // Collects registers dependency injection collectors for worker interceptors, payload converters, and storage drivers.

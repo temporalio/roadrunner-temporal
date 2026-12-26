@@ -11,11 +11,11 @@ import (
 	commonV1 "github.com/roadrunner-server/api-go/v6/common/v1"
 	protoApi "github.com/roadrunner-server/api-go/v6/temporal/v1"
 	"github.com/roadrunner-server/errors"
-	"github.com/temporalio/roadrunner-temporal/v6/internal/logger"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/activity"
+	sdklog "go.temporal.io/sdk/log"
 	sdktemporal "go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -169,7 +169,7 @@ func (r *rpc) ReplayWorkflow(in *protoApi.ReplayRequest, out *protoApi.ReplayRes
 		return nil
 	}
 
-	err := replayer.ReplayWorkflowHistory(logger.NewSlogAdapter(r.plugin.log), &hist)
+	err := replayer.ReplayWorkflowHistory(sdklog.NewStructuredLogger(r.plugin.log), &hist)
 	if err != nil {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.FailedPrecondition),
@@ -320,7 +320,7 @@ func (r *rpc) ReplayFromJSON(in *protoApi.ReplayRequest, out *protoApi.ReplayRes
 	switch in.GetLastEventId() {
 	// we don't have last event ID
 	case 0:
-		err := replayer.ReplayWorkflowHistoryFromJSONFile(logger.NewSlogAdapter(r.plugin.log), in.GetSavePath())
+		err := replayer.ReplayWorkflowHistoryFromJSONFile(sdklog.NewStructuredLogger(r.plugin.log), in.GetSavePath())
 		if err != nil {
 			out.Status = &commonV1.Status{
 				Code:    int32(codes.FailedPrecondition),
@@ -332,7 +332,7 @@ func (r *rpc) ReplayFromJSON(in *protoApi.ReplayRequest, out *protoApi.ReplayRes
 		}
 	default:
 		// we have last event ID
-		err := replayer.ReplayPartialWorkflowHistoryFromJSONFile(logger.NewSlogAdapter(r.plugin.log), in.GetSavePath(), in.GetLastEventId())
+		err := replayer.ReplayPartialWorkflowHistoryFromJSONFile(sdklog.NewStructuredLogger(r.plugin.log), in.GetSavePath(), in.GetLastEventId())
 		if err != nil {
 			out.Status = &commonV1.Status{
 				Code:    int32(codes.FailedPrecondition),
@@ -374,7 +374,7 @@ func (r *rpc) ReplayWorkflowHistory(in *protoApi.History, out *protoApi.ReplayRe
 		return nil
 	}
 
-	err := replayer.ReplayWorkflowHistory(logger.NewSlogAdapter(r.plugin.log), in.GetHistory())
+	err := replayer.ReplayWorkflowHistory(sdklog.NewStructuredLogger(r.plugin.log), in.GetHistory())
 	if err != nil {
 		out.Status = &commonV1.Status{
 			Code:    int32(codes.FailedPrecondition),

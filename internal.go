@@ -10,26 +10,53 @@ import (
 
 	"github.com/roadrunner-server/errors"
 	"github.com/roadrunner-server/pool/v2/pool"
+	staticPool "github.com/roadrunner-server/pool/v2/pool/static_pool"
 	"github.com/temporalio/roadrunner-temporal/v6/aggregatedpool"
 	"github.com/temporalio/roadrunner-temporal/v6/dataconverter"
 	"github.com/temporalio/roadrunner-temporal/v6/internal/codec/proto"
-	"github.com/temporalio/roadrunner-temporal/v6/internal/logger"
 	tclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	sdklog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/worker"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
-
-	staticPool "github.com/roadrunner-server/pool/v2/pool/static_pool"
 )
 
 const (
 	APIKey string = "ApiKey"
 )
 
-func (p *Plugin) initPool() error {
-	var err error
-	var options []staticPool.Options
+func (p *Plugin) initPool() (retErr error) {
+	var (
+		ap      *staticPool.Pool
+		wp      *staticPool.Pool
+		options []staticPool.Options
+	)
+
+	defer func() {
+		if retErr == nil {
+			return
+		}
+
+		p.stopTemporalWorkersLocked()
+		if p.temporal.client != nil {
+			p.temporal.client.Close()
+			p.temporal.client = nil
+		}
+		p.temporal.rrWorkflowDef.Store(nil)
+		p.temporal.rrActivityDef.Store(nil)
+		p.temporal.dataConverter = nil
+		p.codec = nil
+		p.wfP = nil
+		p.actP = nil
+
+		if wp != nil {
+			wp.Destroy(context.Background())
+		}
+		if ap != nil {
+			ap.Destroy(context.Background())
+		}
+	}()
 
 	if p.config.DisableActivityWorkers {
 		options = append(options, staticPool.WithNumWorkers(0))
@@ -49,8 +76,7 @@ func (p *Plugin) initPool() error {
 
 	var dc converter.DataConverter
 	if len(customConverters) > 0 {
-		// Standard converters (Nil, ByteSlice, ProtoJSON, Proto) come first,
-		// then custom converters, then JSON converter last as it accepts any value.
+		// Place standard converters first, custom converters next, and JSON last.
 		pcs := make([]converter.PayloadConverter, 0, 5+len(customConverters))
 		pcs = append(pcs,
 			converter.NewNilPayloadConverter(),
@@ -72,17 +98,16 @@ func (p *Plugin) initPool() error {
 	actDef := aggregatedpool.NewActivityDefinition(codec, ap, p.log, p.config.DisableActivityWorkers)
 	laDef := aggregatedpool.NewLocalActivityFn(codec, ap, p.log)
 
-	// Workflow pool: single dedicated worker with extended allocate timeout.
-	wp, err := p.server.NewPool(
+	// Workflow pool uses one dedicated worker with an extended allocate timeout.
+	wp, err = p.server.NewPool(
 		context.Background(),
 		&pool.Config{
 			NumWorkers:      1,
 			Command:         p.config.Activities.Command,
 			AllocateTimeout: time.Hour * 240,
-			// use the same timeout
-			DestroyTimeout: p.config.Activities.DestroyTimeout,
-			// no supervisor for the workflow worker
-			Supervisor: nil,
+			DestroyTimeout:  p.config.Activities.DestroyTimeout,
+			ResetTimeout:    p.config.Activities.ResetTimeout,
+			Supervisor:      nil,
 		},
 		map[string]string{RrMode: pluginName, RrCodec: RrCodecVal},
 		nil,
@@ -95,13 +120,10 @@ func (p *Plugin) initPool() error {
 		return errors.E(errors.Str("failed to allocate a workflow worker"))
 	}
 
-	// set all fields
-	// we have only 1 worker for the workflow pool
 	p.wwPID.Store(wp.Workers()[0].Pid())
 
 	wfDef := aggregatedpool.NewWorkflowDefinition(codec, laDef.ExecuteLA, wp, p.log)
 
-	// get worker information
 	wi, err := WorkerInfo(codec, wp, p.rrVersion, int(p.wwPID.Load()))
 	if err != nil {
 		return err
@@ -118,6 +140,7 @@ func (p *Plugin) initPool() error {
 
 	p.temporal.rrWorkflowDef.Store(wfDef)
 	p.temporal.rrActivityDef.Store(actDef)
+	p.temporal.dataConverter = rrdc
 	p.codec = codec
 	p.temporal.workerInfo = wi
 	p.temporal.activities = ActivitiesInfo(wi)
@@ -127,7 +150,7 @@ func (p *Plugin) initPool() error {
 	p.wfP = wp
 
 	if !p.lambdaMode {
-		err = p.startWorkers(wfDef, actDef, aggregatedpool.NewNexusHandler(codec, ap, p.log, p.config.Namespace), wi)
+		err = p.startTemporalWorkersLocked(wi)
 		if err != nil {
 			return err
 		}
@@ -166,7 +189,7 @@ func (p *Plugin) initTemporalClient(phpSdkVersion string, flags map[string]strin
 		HostPort:                p.config.Address,
 		MetricsHandler:          p.temporal.mh,
 		Namespace:               p.config.Namespace,
-		Logger:                  logger.NewSlogAdapter(p.log),
+		Logger:                  sdklog.NewStructuredLogger(p.log),
 		DataConverter:           dc,
 		ExternalStorage:         p.temporal.externalStorage,
 		WorkerHeartbeatInterval: heartbeatInterval,
@@ -175,8 +198,8 @@ func (p *Plugin) initTemporalClient(phpSdkVersion string, flags map[string]strin
 		ConnectionOptions: tclient.ConnectionOptions{
 			TLS:         p.temporal.tlsCfg,
 			DialOptions: dialOpts,
-			// explicitly disable TLS if no config provided
-			// because we're always using NewApiKeyDynamicCredentials which leads (from sdk-go 1.39) to TLS by default
+			// Disable TLS when no TLS config is provided because NewAPIKeyDynamicCredentials
+			// enables TLS by default in sdk-go 1.39 and later.
 			TLSDisabled: p.config.TLS == nil,
 		},
 		Credentials: tclient.NewAPIKeyDynamicCredentials(func(context.Context) (string, error) {
@@ -191,7 +214,7 @@ func (p *Plugin) initTemporalClient(phpSdkVersion string, flags map[string]strin
 	var err error
 	p.temporal.client, err = tclient.Dial(opts)
 	if err != nil {
-		return connectError(p.config.Address, err)
+		return fmt.Errorf("failed to connect to the Temporal server at %q: %w; ensure it is reachable and ready to accept connections", p.config.Address, err)
 	}
 
 	p.log.Info("connected to temporal server", "address", p.config.Address)
@@ -217,13 +240,6 @@ func clampWorkerHeartbeatInterval(heartbeatInterval time.Duration, log *slog.Log
 	}
 }
 
-// connectError describes a failed connection to the Temporal server: it names the
-// target address and hints that the server may not be ready yet, while wrapping the
-// underlying cause with %w so errors.Is/As keep working.
-func connectError(addr string, cause error) error {
-	return fmt.Errorf("failed to connect to the Temporal server at %q: %w; ensure it is reachable and ready to accept connections", addr, cause)
-}
-
 func rewriteNameAndVersion(phpSdkVersion string) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		md, ok := metadata.FromOutgoingContext(ctx)
@@ -231,6 +247,7 @@ func rewriteNameAndVersion(phpSdkVersion string) grpc.UnaryClientInterceptor {
 			return invoker(ctx, method, req, reply, cc, opts...)
 		}
 
+		md = md.Copy()
 		md.Set(clientNameHeaderName, clientNameHeaderValue)
 		md.Set(clientVersionHeaderName, phpSdkVersion)
 
