@@ -29,6 +29,7 @@ linters:
     - unconvert
     - unparam
     - unused
+    - usetesting
     - whitespace
   settings:
     misspell:

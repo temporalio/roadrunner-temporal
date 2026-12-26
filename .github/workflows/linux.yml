@@ -209,6 +209,8 @@ jobs:
           sudo update-ca-certificates
 
       - name: Run Temporal plugin unit tests
+        env:
+          GOWORK: off
         run: |
           go test -timeout 20m -v -race -cover -tags=debug -failfast -coverpkg=github.com/temporalio/roadrunner-temporal/v6/... -coverprofile=./tests/coverage-ci/rrt_unit.out -covermode=atomic ./...
 
