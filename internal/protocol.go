@@ -508,13 +508,14 @@ func (cmd ExecuteLocalActivity) LocalActivityParams(env bindings.WorkflowEnviron
 
 	params := bindings.ExecuteLocalActivityParams{
 		ExecuteLocalActivityOptions: truTemOptions,
+		Attempt:                     1,
 		ActivityFn:                  fn,
 		ActivityType:                cmd.Name,
 		InputArgs:                   []any{header, payloads},
 		WorkflowInfo:                env.WorkflowInfo(),
 		DataConverter:               env.GetDataConverter(),
 		FailureConverter:            env.GetFailureConverter(),
-		ScheduledTime:               time.Now(),
+		ScheduledTime:               env.Now(),
 		Header:                      header,
 	}
 

@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/activity"
+	sdktemporal "go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc/codes"
@@ -41,10 +42,12 @@ type RecordHeartbeatRequest struct {
 }
 
 // RecordHeartbeatResponse sent back to the worker to indicate that the activity was canceled, paused or reset.
+// Error is the reason when Canceled is true without a cancel request of the server.
 type RecordHeartbeatResponse struct {
-	Canceled bool `json:"canceled"`
-	Paused   bool `json:"paused"`
-	Reset    bool `json:"reset"`
+	Canceled bool   `json:"canceled"`
+	Paused   bool   `json:"paused"`
+	Reset    bool   `json:"reset"`
+	Error    string `json:"error"`
 }
 
 // RecordActivityHeartbeat records heartbeat for an activity.
@@ -76,17 +79,24 @@ func (r *rpc) RecordActivityHeartbeat(in RecordHeartbeatRequest, out *RecordHear
 
 	activity.RecordHeartbeat(ctx, details)
 
+	*out = heartbeatResponse(ctx)
+	return nil
+}
+
+func heartbeatResponse(ctx context.Context) RecordHeartbeatResponse {
 	cause := context.Cause(ctx)
 	switch {
+	case cause == nil:
+		return RecordHeartbeatResponse{}
 	case stderr.Is(cause, activity.ErrActivityPaused):
-		*out = RecordHeartbeatResponse{Paused: true}
+		return RecordHeartbeatResponse{Paused: true}
 	case stderr.Is(cause, activity.ErrActivityReset):
-		*out = RecordHeartbeatResponse{Reset: true}
+		return RecordHeartbeatResponse{Reset: true}
+	case sdktemporal.IsCanceledError(cause):
+		return RecordHeartbeatResponse{Canceled: true}
 	default:
-		*out = RecordHeartbeatResponse{Canceled: ctx.Err() != nil}
+		return RecordHeartbeatResponse{Canceled: true, Error: cause.Error()}
 	}
-
-	return nil
 }
 
 func (r *rpc) GetActivityNames(_ bool, out *[]string) error {
