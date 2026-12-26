@@ -356,3 +356,82 @@ func TestWorkerInfo_ClosedChannelAndNilPayload(t *testing.T) {
 		require.ErrorContains(t, err, "worker empty response")
 	})
 }
+
+func TestResetDoesNotBlockReadersAndCancelsOnStop(t *testing.T) {
+	w := &blockingWorker{
+		stopping: make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(w.release) })
+	t.Cleanup(release)
+
+	p := &Plugin{
+		log:    slog.New(slog.DiscardHandler),
+		stopCh: make(chan struct{}),
+		wfP:    newStatusTestPool(t, fsm.StateReady),
+		actP:   newStatusTestPool(t, fsm.StateReady),
+		temporal: &temporal{
+			activities: map[string]*internal.ActivityInfo{"act": {}},
+			workflows:  map[string]*internal.WorkflowInfo{"wf": {}},
+			workers:    []worker.Worker{w},
+		},
+	}
+	p.eventBus, p.id = events.NewEventBus()
+
+	resetDone := make(chan error, 1)
+	go func() {
+		resetDone <- p.Reset()
+	}()
+
+	select {
+	case <-w.stopping:
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "Reset did not reach worker stop")
+	}
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		assert.Len(t, p.Workers(), 2)
+
+		st, err := p.Status()
+		assert.NoError(t, err)
+		assert.Equal(t, 200, st.Code)
+
+		rd, err := p.Ready()
+		assert.NoError(t, err)
+		assert.Equal(t, 200, rd.Code)
+
+		var wfNames []string
+		assert.NoError(t, p.RPC().(*rpc).GetWorkflowNames(true, &wfNames))
+		assert.Equal(t, []string{"wf"}, wfNames)
+	}()
+
+	select {
+	case <-readDone:
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "read-only callers blocked while Reset stopped workers")
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- p.Stop(t.Context())
+	}()
+
+	// Releasing the worker lets Reset observe stopCh and exit so Stop destroys the pools cleanly.
+	release()
+
+	select {
+	case err := <-resetDone:
+		require.ErrorContains(t, err, "plugin is stopped")
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "Reset did not exit after Stop")
+	}
+
+	select {
+	case err := <-stopDone:
+		require.NoError(t, err)
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "Stop did not complete after Reset exited")
+	}
+}

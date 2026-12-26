@@ -101,6 +101,7 @@ type Plugin struct {
 	lambdaCancel atomic.Pointer[context.CancelFunc]
 	lambdaDone   chan struct{}
 	invocationMu sync.Mutex
+	resetMu      sync.Mutex
 	stopped      bool
 	inInvocation bool
 }
@@ -354,6 +355,8 @@ func (p *Plugin) Stop(ctx context.Context) error {
 			}
 		}
 
+		// Serialize pool destruction with any in-flight Reset after stopCh cancels it.
+		p.resetMu.Lock()
 		if wfP != nil {
 			wfP.Destroy(ctx)
 		}
@@ -361,6 +364,7 @@ func (p *Plugin) Stop(ctx context.Context) error {
 		if actP != nil {
 			actP.Destroy(ctx)
 		}
+		p.resetMu.Unlock()
 
 		if tallyCloser != nil {
 			if err := tallyCloser.Close(); err != nil && log != nil {
@@ -419,58 +423,127 @@ func (p *Plugin) Workers() []*process.State {
 func (p *Plugin) Reset() error {
 	const op = errors.Op("temporal_reset")
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
+	p.mu.RLock()
 	if p.stopped {
+		p.mu.RUnlock()
+		return errors.E(op, errors.Str("plugin is stopped"))
+	}
+	p.mu.RUnlock()
+
+	p.resetMu.Lock()
+	defer p.resetMu.Unlock()
+
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
 		return errors.E(op, errors.Str("plugin is stopped"))
 	}
 
 	if p.wfP == nil || p.actP == nil {
+		p.mu.Unlock()
 		return errors.E(op, errors.Str("worker pool is not initialized"))
 	}
 
 	p.log.Info("reset signal received, resetting activity and workflow worker pools")
 
-	// Stop Temporal workers before purging the sticky workflow cache.
-	p.stopTemporalWorkersLocked()
-	worker.PurgeStickyWorkflowCache()
-
+	// Detach Temporal workers and snapshot pools under p.mu so read-only callers and Stop do not block.
+	var workers []worker.Worker
+	if p.temporal != nil {
+		workers = p.temporal.workers
+		p.temporal.workers = nil
+	}
+	wfP := p.wfP
+	actP := p.actP
+	codec := p.codec
+	rrVersion := p.rrVersion
+	stopCh := p.stopCh
 	resetTimeout := defaultResetTimeout
 	if p.config != nil && p.config.Activities != nil && p.config.Activities.ResetTimeout > 0 {
 		resetTimeout = p.config.Activities.ResetTimeout
 	}
+	p.mu.Unlock()
 
-	ctxW, cancelW := context.WithTimeout(context.Background(), resetTimeout)
-	defer cancelW()
-	errWp := p.wfP.Reset(ctxW)
+	// Stop Temporal workers before purging the sticky workflow cache.
+	stopWorkers(workers)
+	worker.PurgeStickyWorkflowCache()
+
+	if stopCh != nil {
+		select {
+		case <-stopCh:
+			return errors.E(op, errors.Str("plugin is stopped"))
+		default:
+		}
+	}
+
+	resetCtx, cancelReset := context.WithCancel(context.Background())
+	if stopCh != nil {
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-stopCh:
+				cancelReset()
+			case <-resetCtx.Done():
+			}
+		}()
+		defer func() {
+			cancelReset()
+			<-watchDone
+		}()
+	} else {
+		defer cancelReset()
+	}
+
+	ctxPool, cancelPool := context.WithTimeout(resetCtx, resetTimeout)
+	defer cancelPool()
+
+	var (
+		errWp, errAp error
+		wg           sync.WaitGroup
+	)
+	wg.Go(func() {
+		errWp = wfP.Reset(ctxPool)
+	})
+	wg.Go(func() {
+		errAp = actP.Reset(ctxPool)
+	})
+	wg.Wait()
+
+	if resetCtx.Err() != nil {
+		return errors.E(op, errors.Str("plugin is stopped"))
+	}
+
 	if errWp != nil {
 		return errors.E(op, errWp)
 	}
-
 	p.log.Info("workflow pool restarted")
 
-	if len(p.wfP.Workers()) < 1 {
-		return errors.E(op, errors.Str("failed to allocate a workflow worker"))
-	}
-
-	p.wwPID.Store(p.wfP.Workers()[0].Pid())
-
-	ctxA, cancelA := context.WithTimeout(context.Background(), resetTimeout)
-	defer cancelA()
-	errAp := p.actP.Reset(ctxA)
 	if errAp != nil {
 		return errors.E(op, errAp)
 	}
 	p.log.Info("activity pool restarted")
 
-	wi, err := WorkerInfo(p.codec, p.wfP, p.rrVersion, int(p.wwPID.Load()))
+	wfWorkers := wfP.Workers()
+	if len(wfWorkers) < 1 {
+		return errors.E(op, errors.Str("failed to allocate a workflow worker"))
+	}
+
+	p.wwPID.Store(wfWorkers[0].Pid())
+
+	wi, err := WorkerInfo(codec, wfP, rrVersion, int(p.wwPID.Load()))
 	if err != nil {
 		return err
 	}
 
 	if len(wi) == 0 {
 		return errors.E(op, errors.Str("worker info should contain at least 1 worker"))
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.stopped {
+		return errors.E(op, errors.Str("plugin is stopped"))
 	}
 
 	p.temporal.workerInfo = wi
@@ -483,6 +556,7 @@ func (p *Plugin) Reset() error {
 			return nil
 		}
 
+		p.stopTemporalWorkersLocked()
 		return p.startTemporalWorkersLocked(cloneWorkerInfo(wi, p.config.Lambda.GracefulTimeout, p.log))
 	}
 
