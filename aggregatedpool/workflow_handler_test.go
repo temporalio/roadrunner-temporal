@@ -575,12 +575,6 @@ func TestWorkflow_Execute_DoesNotMutateInputPayloads(t *testing.T) {
 
 // TestWorkflow_DrainPipeline_StopsAfterCompleteWorkflow verifies B36 and B18 pipeline clearing.
 func TestWorkflow_DrainPipeline_StopsAfterCompleteWorkflow(t *testing.T) {
-	env := newWorkflowTestEnv()
-	recCodec := &recordingCodec{flushErr: errors.New("unexpected post-completion flush")}
-	wp := NewWorkflowDefinition(recCodec, nil, &scriptedPool{}, slog.New(slog.DiscardHandler)).NewWorkflowDefinition().(*Workflow)
-	wp.Execute(env, nil, nil)
-	wp.mq.Flush()
-
 	// NewTimer(0) fires inline and sets pendingFlush = true before CompleteWorkflow or ContinueAsNew runs.
 	for _, tc := range []struct {
 		name string

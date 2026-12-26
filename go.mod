@@ -5,12 +5,10 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
-	github.com/aws/aws-lambda-go v1.55.1
 	github.com/aws/aws-sdk-go-v2/config v1.34.3
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.3
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
 	github.com/cactus/go-statsd-client/v5 v5.1.0
-	github.com/google/uuid v1.6.0
 	github.com/nexus-rpc/sdk-go v0.8.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/roadrunner-server/api-go/v6 v6.1.1
@@ -59,6 +57,7 @@ require (
 	github.com/godbus/dbus/v5 v5.2.4 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
 	github.com/golang/mock v1.7.0-rc.1 // indirect
+	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.4 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.35.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20261101121723-be84dd9509a0 // indirect
