@@ -28,6 +28,12 @@ func (e *stubWorkflowEnvironment) GetFailureConverter() converter.FailureConvert
 	return e.failureConverter
 }
 
+func TestLocalActivityParams_FirstAttempt(t *testing.T) {
+	env := &stubWorkflowEnvironment{}
+	params := ExecuteLocalActivity{}.LocalActivityParams(env, nil, nil, nil)
+	require.Equal(t, int32(1), params.Attempt)
+}
+
 func TestLocalActivityParams_FailureConverterDoesNotPanic(t *testing.T) {
 	env := &stubWorkflowEnvironment{
 		info:             &workflow.Info{TaskQueueName: "tq"},
