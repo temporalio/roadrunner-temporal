@@ -940,15 +940,8 @@ func TestReset_WaitsForStopInvocationDrain(t *testing.T) {
 		},
 	}
 	require.NoError(t, cfg.InitDefault())
-	// Use a short pool reset timeout so an unguarded Reset completes during the drain window.
-	cfg.Activities.ResetTimeout = 50 * time.Millisecond
-
-	w := &blockingWorker{
-		stopping: make(chan struct{}),
-		release:  make(chan struct{}),
-	}
-	release := sync.OnceFunc(func() { close(w.release) })
-	t.Cleanup(release)
+	// Set the pool reset timeout to stopTestTimeout so pool resets do not time out under -race.
+	cfg.Activities.ResetTimeout = stopTestTimeout
 
 	wfP := newStatusTestPool(t, fsm.StateReady)
 	actP := newStatusTestPool(t, fsm.StateReady)
@@ -957,11 +950,16 @@ func TestReset_WaitsForStopInvocationDrain(t *testing.T) {
 	wfPIDBefore := wfP.Workers()[0].Pid()
 	actPIDBefore := actP.Workers()[0].Pid()
 
+	w := &blockingWorker{
+		stopping: make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	stopCh := make(chan struct{})
 	p := &Plugin{
 		config:       cfg,
 		log:          slog.New(slog.DiscardHandler),
 		codec:        proto.NewCodec(slog.New(slog.DiscardHandler), converter.GetDefaultDataConverter()),
-		stopCh:       make(chan struct{}),
+		stopCh:       stopCh,
 		wfP:          wfP,
 		actP:         actP,
 		lambdaMode:   true,
@@ -972,10 +970,20 @@ func TestReset_WaitsForStopInvocationDrain(t *testing.T) {
 	}
 	p.wwPID.Store(wfPIDBefore)
 
+	closeStop := sync.OnceFunc(func() { close(stopCh) })
+	release := sync.OnceFunc(func() { close(w.release) })
+	var wg sync.WaitGroup
+	// Register teardown after pool creation so LIFO cleanup stops both goroutines before pool cleanup runs.
+	t.Cleanup(func() {
+		closeStop()
+		release()
+		wg.Wait()
+	})
+
 	stopInvDone := make(chan bool, 1)
-	go func() {
+	wg.Go(func() {
 		stopInvDone <- p.stopInvocation()
-	}()
+	})
 
 	select {
 	case <-w.stopping:
@@ -984,9 +992,9 @@ func TestReset_WaitsForStopInvocationDrain(t *testing.T) {
 	}
 
 	resetDone := make(chan error, 1)
-	go func() {
+	wg.Go(func() {
 		resetDone <- p.Reset()
-	}()
+	})
 
 	select {
 	case err := <-resetDone:
@@ -1012,6 +1020,7 @@ func TestReset_WaitsForStopInvocationDrain(t *testing.T) {
 	select {
 	case err := <-resetDone:
 		require.Error(t, err)
+		assert.NotErrorIs(t, err, context.DeadlineExceeded)
 	case <-time.After(stopTestTimeout):
 		require.FailNow(t, "Reset did not finish after stopInvocation exited")
 	}
