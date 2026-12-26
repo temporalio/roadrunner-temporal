@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 
 	protocolV1 "github.com/roadrunner-server/api-go/v6/temporal/v1"
@@ -159,4 +160,108 @@ func TestLocalActivity_DoNotCompleteOnReturnIsNonRetryable(t *testing.T) {
 	appErr, ok := errors.AsType[*temporal.ApplicationError](execErr)
 	require.True(t, ok, "doNotCompleteOnReturn in local activity must return *temporal.ApplicationError, got %T: %v", execErr, execErr)
 	assert.True(t, appErr.NonRetryable())
+}
+
+func TestPayloadPool_ReusesSmallAndReleasesOversizedBuffers(t *testing.T) {
+	codec := rrproto.NewCodec(slog.New(slog.DiscardHandler), converter.GetDefaultDataConverter())
+
+	smallCtx := &internal.Context{TaskQueue: "default", RrID: "rr-1"}
+	smallMsg := &internal.Message{
+		ID: 1,
+		Payloads: &commonpb.Payloads{
+			Payloads: []*commonpb.Payload{{Data: []byte("small-payload")}},
+		},
+	}
+
+	t.Run("reuses buffers at or below 64 KiB", func(t *testing.T) {
+		var reused bool
+		for range 64 {
+			pl := getPld()
+			require.NoError(t, codec.Encode(smallCtx, pl, smallMsg))
+			pl.Codec = 7
+			pl.Flags = 3
+
+			origCtxCap := cap(pl.Context)
+			origBodyCap := cap(pl.Body)
+			require.Greater(t, origCtxCap, 0)
+			require.LessOrEqual(t, origCtxCap, maxPooledPayloadBufSize)
+			require.Greater(t, origBodyCap, 0)
+			require.LessOrEqual(t, origBodyCap, maxPooledPayloadBufSize)
+
+			origCtxPtr := &pl.Context[0]
+			origBodyPtr := &pl.Body[0]
+
+			putPld(pl)
+
+			next := getPld()
+			if next != pl {
+				putPld(next)
+				continue
+			}
+
+			assert.Zero(t, next.Codec)
+			assert.Zero(t, next.Flags)
+			assert.Empty(t, next.Context)
+			assert.Empty(t, next.Body)
+			assert.Equal(t, origCtxCap, cap(next.Context))
+			assert.Equal(t, origBodyCap, cap(next.Body))
+
+			require.NoError(t, codec.Encode(smallCtx, next, smallMsg))
+			assert.Same(t, origCtxPtr, &next.Context[0])
+			assert.Same(t, origBodyPtr, &next.Body[0])
+
+			putPld(next)
+			reused = true
+			break
+		}
+		require.True(t, reused, "payload pool did not return the same payload for reuse verification")
+	})
+
+	t.Run("releases buffers above 64 KiB", func(t *testing.T) {
+		largeCtx := &internal.Context{
+			TaskQueue: strings.Repeat("q", maxPooledPayloadBufSize+1024),
+			RrID:      "rr-large",
+		}
+		largeMsg := &internal.Message{
+			ID: 2,
+			Payloads: &commonpb.Payloads{
+				Payloads: []*commonpb.Payload{{Data: make([]byte, maxPooledPayloadBufSize+1024)}},
+			},
+		}
+
+		var checked bool
+		for range 64 {
+			pl := getPld()
+			require.NoError(t, codec.Encode(largeCtx, pl, largeMsg))
+			pl.Codec = 9
+			pl.Flags = 5
+
+			require.Greater(t, cap(pl.Context), maxPooledPayloadBufSize)
+			require.Greater(t, cap(pl.Body), maxPooledPayloadBufSize)
+
+			putPld(pl)
+
+			next := getPld()
+			if next != pl {
+				putPld(next)
+				continue
+			}
+
+			assert.Zero(t, next.Codec)
+			assert.Zero(t, next.Flags)
+			assert.Nil(t, next.Context)
+			assert.Nil(t, next.Body)
+			assert.Zero(t, cap(next.Context))
+			assert.Zero(t, cap(next.Body))
+
+			require.NoError(t, codec.Encode(smallCtx, next, smallMsg))
+			assert.LessOrEqual(t, cap(next.Context), maxPooledPayloadBufSize)
+			assert.LessOrEqual(t, cap(next.Body), maxPooledPayloadBufSize)
+
+			putPld(next)
+			checked = true
+			break
+		}
+		require.True(t, checked, "payload pool did not return the same payload for release verification")
+	})
 }

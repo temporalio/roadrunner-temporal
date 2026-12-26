@@ -155,6 +155,7 @@ func (p *Plugin) serveLambda(ctx context.Context, runtimeAPI string, errCh chan<
 
 func (p *Plugin) runLambdaLoop(ctx context.Context, runtimeAPI string) error {
 	client := newLambdaRuntimeClient(runtimeAPI)
+	defer client.httpClient.CloseIdleConnections()
 
 	for {
 		inv, err := client.next(ctx)
@@ -280,6 +281,9 @@ func waitUntil(ctx context.Context, stopAt time.Time) {
 }
 
 func (p *Plugin) startInvocation() error {
+	p.resetMu.Lock()
+	defer p.resetMu.Unlock()
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -299,12 +303,18 @@ func (p *Plugin) startInvocation() error {
 
 func (p *Plugin) stopInvocation() bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	p.stopTemporalWorkersLocked()
 	p.inInvocation = false
+	var workers []worker.Worker
+	if p.temporal != nil {
+		workers = p.temporal.workers
+		p.temporal.workers = nil
+	}
+	stopped := p.stopped
+	p.mu.Unlock()
 
-	return p.stopped
+	stopWorkers(workers)
+
+	return stopped
 }
 
 // startTemporalWorkersLocked builds and starts Temporal workers from wi.

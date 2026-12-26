@@ -248,7 +248,8 @@ func (wp *Workflow) handleExecuteActivity(msg *internal.Message, command *intern
 }
 
 func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *internal.ExecuteChildWorkflow) {
-	wp.log.Debug("execute child workflow request", "ID", msg.ID)
+	msgID := msg.ID
+	wp.log.Debug("execute child workflow request", "ID", msgID)
 	params := command.WorkflowParams(wp.env, msg.Payloads, msg.Header)
 
 	// Always generate a deterministic child workflow ID when none is provided.
@@ -256,6 +257,9 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 		nextID := wp.seqID.Add(1)
 		params.WorkflowID = wp.env.WorkflowInfo().WorkflowExecution.RunID + "_" + strconv.FormatUint(nextID, 10)
 	}
+
+	namespace := params.Namespace
+	workflowID := params.WorkflowID
 
 	var (
 		started         bool
@@ -265,7 +269,7 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 		returned        bool
 		inlineErr       error
 	)
-	completionCb := wp.createCallback(msg.ID, "ExecuteChildWorkflow")
+	completionCb := wp.createCallback(msgID, "ExecuteChildWorkflow")
 
 	wp.env.ExecuteChildWorkflow(
 		params,
@@ -275,7 +279,7 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 				inlineErr = err
 			}
 			if returned {
-				wp.ids.Discard(msg.ID)
+				wp.ids.Discard(msgID)
 			}
 			completionCb(result, err)
 		},
@@ -287,7 +291,7 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 					// Defer cancellation until workflow task execution so command state matches sdk-go.
 					cancelChild := func() {
 						if !finished {
-							wp.env.RequestCancelChildWorkflow(params.Namespace, params.WorkflowID, "")
+							wp.env.RequestCancelChildWorkflow(namespace, workflowID, "")
 						}
 					}
 					if wp.inLoop.Load() {
@@ -297,24 +301,24 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 					}
 				}
 			}
-			wp.ids.Push(msg.ID, r, e)
+			wp.ids.Push(msgID, r, e)
 		},
 	)
 	returned = true
 
 	if finished {
 		if !startedCalled && inlineErr != nil {
-			wp.ids.Push(msg.ID, bindings.WorkflowExecution{}, inlineErr)
+			wp.ids.Push(msgID, bindings.WorkflowExecution{}, inlineErr)
 		}
 		return
 	}
 
-	wp.canceller.Register(msg.ID, func() error {
+	wp.canceller.Register(msgID, func() error {
 		if finished {
 			return nil
 		}
 		if started {
-			wp.env.RequestCancelChildWorkflow(params.Namespace, params.WorkflowID, "")
+			wp.env.RequestCancelChildWorkflow(namespace, workflowID, "")
 			return nil
 		}
 		cancelRequested = true
@@ -323,10 +327,12 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 }
 
 func (wp *Workflow) handleGetChildWorkflowExecution(msg *internal.Message, command *internal.GetChildWorkflowExecution) {
-	wp.log.Debug("get child workflow execution request", "ID", msg.ID)
-	wp.ids.Listen(command.ID, func(w bindings.WorkflowExecution, err error) {
-		defer wp.ids.Discard(command.ID)
-		cl := wp.createCallback(msg.ID, "GetChildWorkflow")
+	msgID := msg.ID
+	targetID := command.ID
+	wp.log.Debug("get child workflow execution request", "ID", msgID)
+	wp.ids.Listen(targetID, func(w bindings.WorkflowExecution, err error) {
+		defer wp.ids.Discard(targetID)
+		cl := wp.createCallback(msgID, "GetChildWorkflow")
 
 		if err != nil {
 			cl(nil, err)
@@ -384,22 +390,24 @@ func (wp *Workflow) handleGetVersion(msg *internal.Message, command *internal.Ge
 }
 
 func (wp *Workflow) handleSideEffect(msg *internal.Message, command *internal.SideEffect) error {
-	wp.log.Debug("side-effect request", "ID", msg.ID)
+	msgID := msg.ID
+	payloads := msg.Payloads
+	wp.log.Debug("side-effect request", "ID", msgID)
 
 	var flushErr error
 	wp.env.SideEffect(
 		func() (*commonpb.Payloads, error) {
-			return msg.Payloads, nil
+			return payloads, nil
 		},
 		func(result *commonpb.Payloads, err error) {
-			wp.log.Debug("executing side-effect callback", "ID", msg.ID)
+			wp.log.Debug("executing side-effect callback", "ID", msgID)
 			if err != nil {
-				wp.mq.PushError(msg.ID, wp.failureConverter().ErrorToFailure(err), 0)
+				wp.mq.PushError(msgID, wp.failureConverter().ErrorToFailure(err), 0)
 				wp.pendingFlush = true
 				return
 			}
 
-			wp.mq.PushResponse(msg.ID, result, 0)
+			wp.mq.PushResponse(msgID, result, 0)
 			flushErr = wp.flushQueue()
 		},
 		command.Summary,
@@ -646,8 +654,9 @@ func (wp *Workflow) buildTypedSearchAttributeUpdate(k string, v *internal.TypedS
 func (wp *Workflow) handleExecuteNexusOperation(msg *internal.Message, command *internal.ExecuteNexusOperation) error {
 	const op = errors.Op("handleMessage")
 
+	msgID := msg.ID
 	wp.log.Debug("nexus operation request",
-		"ID", msg.ID,
+		"ID", msgID,
 		"endpoint", command.Endpoint,
 		"service", command.Service,
 		"operation", command.Operation,
@@ -663,15 +672,15 @@ func (wp *Workflow) handleExecuteNexusOperation(msg *internal.Message, command *
 		started   bool
 		returned  bool
 	)
-	completionCb := wp.createCallback(msg.ID, "ExecuteNexusOperation")
+	completionCb := wp.createCallback(msgID, "ExecuteNexusOperation")
 	startedCb := func(token string, err error) {
 		started = true
 		if wp.deliverInline() {
-			wp.nexusStarted.Push(msg.ID, token, err)
+			wp.nexusStarted.Push(msgID, token, err)
 			return
 		}
 		wp.callbacks = append(wp.callbacks, func() {
-			wp.nexusStarted.Push(msg.ID, token, err)
+			wp.nexusStarted.Push(msgID, token, err)
 		})
 	}
 
@@ -688,8 +697,8 @@ func (wp *Workflow) handleExecuteNexusOperation(msg *internal.Message, command *
 			completionCb(payloads, err)
 			if returned {
 				cleanup := func() {
-					wp.nexusStarted.Discard(msg.ID)
-					delete(wp.nexusAbandonOps, msg.ID)
+					wp.nexusStarted.Discard(msgID)
+					delete(wp.nexusAbandonOps, msgID)
 				}
 				if wp.inLoop.Load() {
 					cleanup()
@@ -705,7 +714,7 @@ func (wp *Workflow) handleExecuteNexusOperation(msg *internal.Message, command *
 	// ExecuteNexusOperation returns 0 when metadata encoding fails and runs the completion callback inline.
 	if nexusSeq == 0 {
 		if inlineErr != nil {
-			wp.nexusStarted.Push(msg.ID, "", inlineErr)
+			wp.nexusStarted.Push(msgID, "", inlineErr)
 		}
 		return nil
 	}
@@ -715,20 +724,20 @@ func (wp *Workflow) handleExecuteNexusOperation(msg *internal.Message, command *
 		if wp.nexusAbandonOps == nil {
 			wp.nexusAbandonOps = make(map[uint64]struct{})
 		}
-		wp.nexusAbandonOps[msg.ID] = struct{}{}
+		wp.nexusAbandonOps[msgID] = struct{}{}
 	}
 
-	wp.canceller.Register(msg.ID, func() error {
+	wp.canceller.Register(msgID, func() error {
 		if cancelType == workflow.NexusOperationCancellationTypeAbandon {
 			wp.log.Debug("abandon nexus operation request", "seq", nexusSeq)
-			delete(wp.nexusAbandonOps, msg.ID)
+			delete(wp.nexusAbandonOps, msgID)
 			wp.env.AbandonNexusOperation(nexusSeq)
 			// Resolve pending GetNexusOperationStarted without pushing a response for ExecuteNexusOperation's ID,
 			// because sdk-php Scope::onRequest already rejected the start request locally.
 			if !started {
-				wp.nexusStarted.Push(msg.ID, "", temporal.NewCanceledError())
+				wp.nexusStarted.Push(msgID, "", temporal.NewCanceledError())
 			}
-			wp.nexusStarted.Discard(msg.ID)
+			wp.nexusStarted.Discard(msgID)
 			return nil
 		}
 		wp.log.Debug("cancel nexus operation request", "seq", nexusSeq)
@@ -740,17 +749,19 @@ func (wp *Workflow) handleExecuteNexusOperation(msg *internal.Message, command *
 }
 
 func (wp *Workflow) handleGetNexusOperationStarted(msg *internal.Message, command *internal.GetNexusOperationStarted) {
-	wp.log.Debug("get nexus operation started", "ID", msg.ID, "startID", command.ID)
+	msgID := msg.ID
+	targetID := command.ID
+	wp.log.Debug("get nexus operation started", "ID", msgID, "startID", targetID)
 
 	delivered := false
 	// Discard the entry after consumption so a fast operation stays available until PHP requests it.
-	wp.nexusStarted.Listen(command.ID, func(token string, err error) {
+	wp.nexusStarted.Listen(targetID, func(token string, err error) {
 		delivered = true
-		wp.canceller.Discard(msg.ID)
-		defer wp.nexusStarted.Discard(command.ID)
+		wp.canceller.Discard(msgID)
+		defer wp.nexusStarted.Discard(targetID)
 		wp.pendingFlush = true
 		if err != nil {
-			wp.mq.PushError(msg.ID, wp.failureConverter().ErrorToFailure(err), 0)
+			wp.mq.PushError(msgID, wp.failureConverter().ErrorToFailure(err), 0)
 			return
 		}
 		payloads, convErr := wp.env.GetDataConverter().ToPayloads(internal.NexusStartEnvelope{
@@ -758,20 +769,20 @@ func (wp *Workflow) handleGetNexusOperationStarted(msg *internal.Message, comman
 			Token: token,
 		})
 		if convErr != nil {
-			wp.mq.PushError(msg.ID, wp.failureConverter().ErrorToFailure(convErr), 0)
+			wp.mq.PushError(msgID, wp.failureConverter().ErrorToFailure(convErr), 0)
 			return
 		}
-		wp.mq.PushResponse(msg.ID, payloads, 0)
+		wp.mq.PushResponse(msgID, payloads, 0)
 	})
 
 	// Register a canceller only for Abandon operations so TryCancel/WaitRequested/WaitCompleted
 	// continue waiting for the SDK's lifecycle callback.
 	if !delivered {
-		if _, isAbandon := wp.nexusAbandonOps[command.ID]; isAbandon {
-			wp.canceller.Register(msg.ID, func() error {
-				wp.nexusStarted.Discard(command.ID)
+		if _, isAbandon := wp.nexusAbandonOps[targetID]; isAbandon {
+			wp.canceller.Register(msgID, func() error {
+				wp.nexusStarted.Discard(targetID)
 				wp.pendingFlush = true
-				wp.mq.PushError(msg.ID, wp.failureConverter().ErrorToFailure(temporal.NewCanceledError()), 0)
+				wp.mq.PushError(msgID, wp.failureConverter().ErrorToFailure(temporal.NewCanceledError()), 0)
 				return nil
 			})
 		}

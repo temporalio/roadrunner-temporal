@@ -95,6 +95,8 @@ func (la *LocalActivityFn) ExecuteLA(ctx context.Context, hdr *commonpb.Header, 
 	return retPld.Payloads, nil
 }
 
+const maxPooledPayloadBufSize = 64 * 1024
+
 var pldP = sync.Pool{ //nolint:gochecknoglobals // shared payload pool reduces allocations across exec calls
 	New: func() any {
 		return &payload.Payload{}
@@ -107,8 +109,17 @@ func getPld() *payload.Payload {
 
 func putPld(pld *payload.Payload) {
 	pld.Codec = 0
-	pld.Context = nil
-	pld.Body = nil
+	pld.Flags = 0
+	if cap(pld.Context) <= maxPooledPayloadBufSize {
+		pld.Context = pld.Context[:0]
+	} else {
+		pld.Context = nil
+	}
+	if cap(pld.Body) <= maxPooledPayloadBufSize {
+		pld.Body = pld.Body[:0]
+	} else {
+		pld.Body = nil
+	}
 	pldP.Put(pld)
 }
 

@@ -100,6 +100,7 @@ type Plugin struct {
 	lambdaMode   bool
 	lambdaCancel atomic.Pointer[context.CancelFunc]
 	lambdaDone   chan struct{}
+	// Lock order: invocationMu -> resetMu -> mu.
 	invocationMu sync.Mutex
 	resetMu      sync.Mutex
 	stopped      bool
@@ -257,13 +258,15 @@ func (p *Plugin) handleWorkerStoppedEvent(ev events.Event) error {
 }
 
 // handleLambdaWorkflowWorkerStop updates the tracked workflow worker PID, stops active
-// Lambda Temporal workers before purging the sticky cache, and restarts them if an
-// invocation is still active.
+// Lambda Temporal workers outside p.mu before purging the sticky cache, and restarts
+// them if the invocation is still active.
 func (p *Plugin) handleLambdaWorkflowWorkerStop(message string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.resetMu.Lock()
+	defer p.resetMu.Unlock()
 
+	p.mu.Lock()
 	if p.stopped {
+		p.mu.Unlock()
 		return nil
 	}
 
@@ -273,27 +276,36 @@ func (p *Plugin) handleLambdaWorkflowWorkerStop(message string) error {
 		}
 	}
 
-	if len(p.temporal.workers) > 0 {
-		p.log.Debug("workflow worker stopped during invocation, purging sticky cache",
+	var workers []worker.Worker
+	if p.temporal != nil {
+		workers = p.temporal.workers
+		p.temporal.workers = nil
+	}
+	p.mu.Unlock()
+
+	if len(workers) == 0 {
+		p.log.Debug("workflow worker stopped between invocations, updated workflow worker pid",
 			"message", message,
 			"pid", p.wwPID.Load(),
 		)
-		p.stopTemporalWorkersLocked()
-		worker.PurgeStickyWorkflowCache()
-
-		if p.inInvocation && len(p.temporal.workerInfo) > 0 {
-			return p.startTemporalWorkersLocked(cloneWorkerInfo(p.temporal.workerInfo, p.config.Lambda.GracefulTimeout, p.log))
-		}
-
 		return nil
 	}
 
-	p.log.Debug("workflow worker stopped between invocations, updated workflow worker pid",
+	p.log.Debug("workflow worker stopped during invocation, purging sticky cache",
 		"message", message,
 		"pid", p.wwPID.Load(),
 	)
+	stopWorkers(workers)
+	worker.PurgeStickyWorkflowCache()
 
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.stopped || !p.inInvocation || len(p.temporal.workerInfo) == 0 || len(p.temporal.workers) > 0 {
+		return nil
+	}
+
+	return p.startTemporalWorkersLocked(cloneWorkerInfo(p.temporal.workerInfo, p.config.Lambda.GracefulTimeout, p.log))
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
@@ -556,7 +568,6 @@ func (p *Plugin) Reset() error {
 			return nil
 		}
 
-		p.stopTemporalWorkersLocked()
 		return p.startTemporalWorkersLocked(cloneWorkerInfo(wi, p.config.Lambda.GracefulTimeout, p.log))
 	}
 
