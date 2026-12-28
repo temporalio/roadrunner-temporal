@@ -1,6 +1,7 @@
 package canceller
 
 import (
+	"errors"
 	"sync"
 )
 
@@ -11,6 +12,10 @@ type Canceller struct {
 }
 
 func (c *Canceller) Register(id uint64, cancel Cancellable) {
+	if cancel == nil {
+		return
+	}
+
 	c.ids.Store(id, cancel)
 }
 
@@ -18,19 +23,19 @@ func (c *Canceller) Discard(id uint64) {
 	c.ids.Delete(id)
 }
 
+// Cancel invokes all registered cancellers for ids and joins every returned error.
 func (c *Canceller) Cancel(ids ...uint64) error {
-	var err error
+	var errs []error
 	for _, id := range ids {
 		cancel, ok := c.ids.LoadAndDelete(id)
 		if !ok {
 			continue
 		}
 
-		err = cancel.(Cancellable)()
-		if err != nil {
-			return err
+		if err := cancel.(Cancellable)(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }

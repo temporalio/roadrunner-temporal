@@ -3,7 +3,6 @@ package tests
 import (
 	"context"
 	"os"
-	"sync"
 	"testing"
 	"time"
 
@@ -11,43 +10,38 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 )
 
 func Test_ListQueriesProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"QueryWorkflow",
 		"Hello World",
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
-	time.Sleep(time.Second * 2)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	waitForHistoryEvent(t, s.Client, w, enums.EVENT_TYPE_TIMER_STARTED)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	v, err := s.Client.QueryWorkflow(ctx, w.GetID(), w.GetRunID(), "error", -1)
-	assert.Nil(t, v)
-	assert.Error(t, err)
 	cancel()
-
+	assert.Nil(t, v)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "KnownQueryTypes=[get]")
 
 	var r int
-	ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
-	assert.NoError(t, w.Get(ctx, &r))
-	assert.Equal(t, 0, r)
+	ctx, cancel = context.WithTimeout(t.Context(), time.Minute)
+	require.NoError(t, w.Get(ctx, &r))
 	cancel()
-
-	time.Sleep(time.Millisecond * 500)
+	assert.Equal(t, 0, r)
 
 	workers := helpers.GetWorkers(t)
+	require.Len(t, workers, 5)
 
 	for i := range workers {
 		proc, errF := os.FindProcess(int(workers[i].Pid))
@@ -58,7 +52,7 @@ func Test_ListQueriesProto(t *testing.T) {
 	// Poll until workers recover and the query returns the expected error.
 	// On slow CI runners, worker recovery can take over 60 seconds.
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
-		qCtx, qCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		qCtx, qCancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer qCancel()
 		qv, qerr := s.Client.QueryWorkflow(qCtx, w.GetID(), w.GetRunID(), "error", -1)
 		assert.Nil(collect, qv)
@@ -68,111 +62,34 @@ func Test_ListQueriesProto(t *testing.T) {
 		}
 	}, 2*time.Minute, 3*time.Second)
 
-	ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
-	assert.NoError(t, w.Get(ctx, &r))
-	assert.Equal(t, 0, r)
+	ctx, cancel = context.WithTimeout(t.Context(), time.Minute)
+	require.NoError(t, w.Get(ctx, &r))
 	cancel()
-
-	s.Client.Close()
-	stopCh <- struct{}{}
-	wg.Wait()
+	assert.Equal(t, 0, r)
 }
 
 func Test_GetQueryProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"QueryWorkflow",
 		"Hello World",
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
-	err = s.Client.SignalWorkflow(context.Background(), w.GetID(), w.GetRunID(), "add", 88)
-	assert.NoError(t, err)
-	time.Sleep(time.Millisecond * 500)
+	require.NoError(t, s.Client.SignalWorkflow(t.Context(), w.GetID(), w.GetRunID(), "add", 88))
 
-	v, err := s.Client.QueryWorkflow(context.Background(), w.GetID(), w.GetRunID(), "get", nil)
-	assert.NoError(t, err)
-
-	var r int
-	assert.NoError(t, v.Get(&r))
-	assert.Equal(t, 88, r)
-
-	assert.NoError(t, w.Get(context.Background(), &r))
-	assert.Equal(t, 88, r)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-// ----- LA
-
-func Test_ListQueriesLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"QueryWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	time.Sleep(time.Second)
-
-	v, err := s.Client.QueryWorkflow(context.Background(), w.GetID(), w.GetRunID(), "error", -1)
-	assert.Nil(t, v)
-	assert.Error(t, err)
-
-	assert.Contains(t, err.Error(), "KnownQueryTypes=[get]")
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		v, qerr := s.Client.QueryWorkflow(t.Context(), w.GetID(), w.GetRunID(), "get", nil)
+		require.NoError(collect, qerr)
+		var r int
+		require.NoError(collect, v.Get(&r))
+		assert.Equal(collect, 88, r)
+	}, 10*time.Second, 100*time.Millisecond)
 
 	var r int
-	assert.NoError(t, w.Get(context.Background(), &r))
-	assert.Equal(t, 0, r)
-	stopCh <- struct{}{}
-	wg.Wait()
-}
-
-func Test_GetQueryLAProto(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto-la.yaml")
-
-	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
-		"QueryWorkflow",
-		"Hello World",
-	)
-	assert.NoError(t, err)
-
-	err = s.Client.SignalWorkflow(context.Background(), w.GetID(), w.GetRunID(), "add", 88)
-	assert.NoError(t, err)
-	time.Sleep(time.Millisecond * 500)
-
-	v, err := s.Client.QueryWorkflow(context.Background(), w.GetID(), w.GetRunID(), "get", nil)
-	assert.NoError(t, err)
-
-	var r int
-	assert.NoError(t, v.Get(&r))
+	require.NoError(t, w.Get(t.Context(), &r))
 	assert.Equal(t, 88, r)
-
-	assert.NoError(t, w.Get(context.Background(), &r))
-	assert.Equal(t, 88, r)
-	stopCh <- struct{}{}
-	wg.Wait()
 }

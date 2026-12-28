@@ -34,10 +34,7 @@ func Test_ExternalStorage_OffloadsAndResolvesPayloads(t *testing.T) {
 	fakeS3 := newMemoryS3Server(t)
 	t.Setenv("S3_ENDPOINT", fakeS3.URL)
 
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServerWithExternalStorage(t, stopCh, wg, "../configs/.rr-external-storage.yaml", externalStorage(t, fakeS3.URL))
+	s := helpers.NewTestServerWithExternalStorage(t, "../configs/.rr-external-storage.yaml", externalStorage(t, fakeS3.URL))
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -80,10 +77,6 @@ func Test_ExternalStorage_OffloadsAndResolvesPayloads(t *testing.T) {
 		"workflow result": false,
 	})
 	assert.Equal(t, objectsAfterLarge, fakeS3.objectCount())
-
-	stopCh <- struct{}{}
-	wg.Wait()
-	time.Sleep(time.Second)
 }
 
 func Test_ExternalStorage_CustomDriverPlugin(t *testing.T) {
@@ -93,10 +86,7 @@ func Test_ExternalStorage_CustomDriverPlugin(t *testing.T) {
 		PayloadSizeThreshold: 1024,
 	}
 
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServerWithExternalStorage(t, stopCh, wg, "../configs/.rr-external-storage-custom.yaml", storage, driverPlugin)
+	s := helpers.NewTestServerWithExternalStorage(t, "../configs/.rr-external-storage-custom.yaml", storage, driverPlugin)
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -121,10 +111,6 @@ func Test_ExternalStorage_CustomDriverPlugin(t *testing.T) {
 	t.Run("downloadWFHistory", helpers.DownloadWFHistory("127.0.0.1:6001", w.GetID(), w.GetRunID(), "ExternalStorageWorkflow", historyPath))
 	assertDownloadedHistoryReferences(t, historyPath, "test.memory")
 	t.Run("replayFromJSON", helpers.ReplayFromJSON("127.0.0.1:6001", historyPath, "ExternalStorageWorkflow"))
-
-	stopCh <- struct{}{}
-	wg.Wait()
-	time.Sleep(time.Second)
 }
 
 func assertDownloadedHistoryReferences(t *testing.T, historyPath, driverName string) {

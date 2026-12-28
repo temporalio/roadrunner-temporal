@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -16,30 +15,37 @@ import (
 	temporalClient "go.temporal.io/sdk/client"
 )
 
-// End-to-end: a worker booted with worker_heartbeat_interval actually sends
-// heartbeats, so the server reports it via ListWorkers.
-func Test_WorkerHeartbeat_ReportsRunningWorker(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-worker-heartbeat.yaml")
+// Test_WorkerHeartbeat_ReportsRunningWorkerAndHostResources verifies that a worker with
+// worker_heartbeat_interval sends heartbeats carrying host CPU and memory usage via SysInfoProvider.
+func Test_WorkerHeartbeat_ReportsRunningWorkerAndHostResources(t *testing.T) {
+	s := helpers.NewTestServer(t, "../configs/.rr-worker-heartbeat.yaml")
 
-	// Interval is 1s; poll ListWorkers until our task queue's worker shows up.
+	// Interval is 1s; poll until a heartbeat carrying host memory usage appears.
 	require.Eventually(t, func() bool {
-		return defaultQueueHeartbeat(s.Client) != nil
-	}, 15*time.Second, time.Second, "server should report a heartbeating worker on the default task queue")
+		return defaultQueueHeartbeat(t.Context(), s.Client).GetHostInfo().GetCurrentHostMemUsage() > 0
+	}, 15*time.Second, time.Second, "server should report a heartbeating worker with host resource usage on the default task queue")
 
-	stopCh <- struct{}{}
-	wg.Wait()
+	// Re-fetch outside the Eventually closure to avoid sharing state across goroutines under -race.
+	hb := defaultQueueHeartbeat(t.Context(), s.Client)
+	require.NotNil(t, hb)
+
+	hi := hb.GetHostInfo()
+	require.NotNil(t, hi)
+
+	// SysInfoProvider reports fractions of total capacity in [0, 1].
+	require.Greater(t, hi.GetCurrentHostMemUsage(), float32(0))
+	require.LessOrEqual(t, hi.GetCurrentHostMemUsage(), float32(1))
+	require.GreaterOrEqual(t, hi.GetCurrentHostCpuUsage(), float32(0))
+	require.LessOrEqual(t, hi.GetCurrentHostCpuUsage(), float32(1))
 }
 
-func defaultQueueHeartbeat(c temporalClient.Client) *workerpb.WorkerHeartbeat {
+func defaultQueueHeartbeat(ctx context.Context, c temporalClient.Client) *workerpb.WorkerHeartbeat {
 	pid := strconv.Itoa(os.Getpid())
 
 	var newest *workerpb.WorkerListInfo
 	var pageToken []byte
 	for {
-		resp, err := c.WorkflowService().ListWorkers(context.Background(), &workflowservice.ListWorkersRequest{
+		resp, err := c.WorkflowService().ListWorkers(ctx, &workflowservice.ListWorkersRequest{
 			Namespace:     "default",
 			PageSize:      100,
 			NextPageToken: pageToken,
@@ -67,7 +73,7 @@ func defaultQueueHeartbeat(c temporalClient.Client) *workerpb.WorkerHeartbeat {
 		return nil
 	}
 
-	desc, err := c.WorkflowService().DescribeWorker(context.Background(), &workflowservice.DescribeWorkerRequest{
+	desc, err := c.WorkflowService().DescribeWorker(ctx, &workflowservice.DescribeWorkerRequest{
 		Namespace:         "default",
 		WorkerInstanceKey: newest.GetWorkerInstanceKey(),
 	})
@@ -76,32 +82,4 @@ func defaultQueueHeartbeat(c temporalClient.Client) *workerpb.WorkerHeartbeat {
 	}
 
 	return desc.GetWorkerInfo().GetWorkerHeartbeat()
-}
-
-// End-to-end: heartbeats carry host CPU/memory usage via WorkerOptions.SysInfoProvider.
-// Without it the SDK reports zeros and the Temporal UI Workers panel shows "Missing Dependency".
-func Test_WorkerHeartbeat_ReportsHostResourceUsage(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-worker-heartbeat.yaml")
-
-	// Interval is 1s; poll until a heartbeat carrying host memory usage shows up.
-	require.Eventually(t, func() bool {
-		return defaultQueueHeartbeat(s.Client).GetHostInfo().GetCurrentHostMemUsage() > 0
-	}, 15*time.Second, time.Second, "server should report host resource usage for the heartbeating worker")
-
-	// Re-fetch outside the Eventually closure to stay race-free under -race.
-	hi := defaultQueueHeartbeat(s.Client).GetHostInfo()
-	require.NotNil(t, hi)
-
-	// The provider reports fractions of total, not percentages.
-	require.Greater(t, hi.GetCurrentHostMemUsage(), float32(0))
-	require.LessOrEqual(t, hi.GetCurrentHostMemUsage(), float32(1))
-	// CPU can legitimately sample as 0 on an idle host, so only bound it.
-	require.GreaterOrEqual(t, hi.GetCurrentHostCpuUsage(), float32(0))
-	require.LessOrEqual(t, hi.GetCurrentHostCpuUsage(), float32(1))
-
-	stopCh <- struct{}{}
-	wg.Wait()
 }

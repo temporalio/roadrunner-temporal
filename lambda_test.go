@@ -3,17 +3,27 @@ package rrtemporal
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderr "errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/roadrunner-server/events"
+	"github.com/roadrunner-server/pool/v2/fsm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
+	"github.com/temporalio/roadrunner-temporal/v6/internal/codec/proto"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 )
 
@@ -195,7 +205,7 @@ func TestCloneWorkerInfo(t *testing.T) {
 	}
 }
 
-func TestStopTemporalWorkersLocked_Concurrent(t *testing.T) {
+func TestStopWorkers_Concurrent(t *testing.T) {
 	secondEntered := make(chan struct{})
 	firstBlocked := make(chan struct{})
 
@@ -216,19 +226,10 @@ func TestStopTemporalWorkersLocked_Concurrent(t *testing.T) {
 		},
 	}
 
-	p := &Plugin{
-		temporal: &temporal{
-			workers: []worker.Worker{w1, w2},
-		},
-	}
-
-	p.mu.Lock()
-	p.stopTemporalWorkersLocked()
-	p.mu.Unlock()
+	stopWorkers([]worker.Worker{w1, w2})
 
 	assert.Equal(t, int32(1), w1.stopped.Load())
 	assert.Equal(t, int32(1), w2.stopped.Load())
-	assert.Nil(t, p.temporal.workers)
 }
 
 func TestStartWorkerSlice(t *testing.T) {
@@ -340,18 +341,6 @@ func TestHandleInvocation(t *testing.T) {
 			},
 			err: "context canceled",
 		},
-		{
-			name: "context canceled during active wait wakes immediately and returns error",
-			makeCtx: func(t *testing.T) context.Context {
-				ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(cfg.Lambda.ShutdownBuffer+30*time.Second))
-				go func() {
-					time.Sleep(50 * time.Millisecond)
-					cancel()
-				}()
-				return ctx
-			},
-			err: "context canceled",
-		},
 	}
 
 	for _, tc := range cases {
@@ -371,6 +360,29 @@ func TestHandleInvocation(t *testing.T) {
 			assert.Less(t, time.Since(started), 2*time.Second)
 		})
 	}
+
+	t.Run("context canceled during active wait wakes immediately and returns error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := &Plugin{
+				config:   cfg,
+				log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+				temporal: &temporal{},
+			}
+
+			ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(cfg.Lambda.ShutdownBuffer+30*time.Second))
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				cancel()
+			}()
+
+			started := time.Now()
+			err := p.handleInvocation(ctx)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "context canceled")
+			assert.Equal(t, 50*time.Millisecond, time.Since(started))
+		})
+	})
 }
 
 func TestHandleInvocation_SerializesConcurrentCalls(t *testing.T) {
@@ -433,7 +445,7 @@ func TestHandleWorkerStoppedEvent_Lambda(t *testing.T) {
 		expectLog     string
 	}{
 		{
-			name:          "workflow worker stopped during invocation keeps active workers polling",
+			name:          "workflow worker stopped during invocation stops active workers before purging sticky cache",
 			wwPID:         1234,
 			message:       "process exited, pid: 1234",
 			activeWorkers: true,
@@ -476,14 +488,542 @@ func TestHandleWorkerStoppedEvent_Lambda(t *testing.T) {
 			ev := events.NewEvent(events.EventWorkerStopped, pluginName, tc.message)
 			require.NoError(t, p.handleWorkerStoppedEvent(ev))
 
-			if tc.activeWorkers {
+			switch {
+			case tc.activeWorkers && tc.message == "process exited, pid: 1234":
+				assert.Equal(t, int32(1), active.stopped.Load())
+			case tc.activeWorkers:
 				assert.Equal(t, int32(0), active.stopped.Load())
 				assert.Len(t, p.temporal.workers, 1)
-			} else {
+			default:
 				assert.Nil(t, p.temporal.workers)
 			}
 
 			assert.Contains(t, logs.String(), tc.expectLog)
 		})
 	}
+}
+
+func TestServeLambda_CancelableRuntimeAPI(t *testing.T) {
+	cfg := &Config{
+		Lambda: Lambda{
+			GracefulTimeout: 50 * time.Millisecond,
+			ShutdownBuffer:  100 * time.Millisecond,
+		},
+	}
+	require.NoError(t, cfg.InitDefault())
+
+	type invokeReq struct {
+		id       string
+		deadline string
+	}
+	type invokeResp struct {
+		failed bool
+		id     string
+		body   string
+	}
+
+	nextCh := make(chan invokeReq)
+	respCh := make(chan invokeResp, 4)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /2018-06-01/runtime/invocation/next", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case inv := <-nextCh:
+			w.Header().Set(lambdaHeaderRequestID, inv.id)
+			if inv.deadline != "" {
+				w.Header().Set(lambdaHeaderDeadlineMS, inv.deadline)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("POST /2018-06-01/runtime/invocation/{id}/response", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusAccepted)
+		respCh <- invokeResp{failed: false, id: r.PathValue("id"), body: string(body)}
+	})
+	mux.HandleFunc("POST /2018-06-01/runtime/invocation/{id}/error", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusAccepted)
+		respCh <- invokeResp{failed: true, id: r.PathValue("id"), body: string(body)}
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	p := &Plugin{
+		config:   cfg,
+		log:      slog.New(slog.DiscardHandler),
+		temporal: &temporal{},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+
+	go p.serveLambda(ctx, strings.TrimPrefix(srv.URL, "http://"), errCh, done)
+
+	// 1. Insufficient budget posts /error and keeps polling.
+	nextCh <- invokeReq{
+		id:       "req-short",
+		deadline: fmt.Sprintf("%d", time.Now().Add(500*time.Millisecond).UnixMilli()),
+	}
+	res := <-respCh
+	require.True(t, res.failed)
+	assert.Equal(t, "req-short", res.id)
+	var errBody lambdaErrorBody
+	require.NoError(t, json.Unmarshal([]byte(res.body), &errBody))
+	assert.Contains(t, errBody.Message, "insufficient invocation time")
+
+	// 2. Invalid deadline header posts /error and keeps polling.
+	nextCh <- invokeReq{
+		id:       "req-bad-deadline",
+		deadline: "not-a-timestamp",
+	}
+	res = <-respCh
+	require.True(t, res.failed)
+	assert.Equal(t, "req-bad-deadline", res.id)
+	assert.Contains(t, res.body, "failed to parse deadline")
+
+	// 3. Valid invocation completes and posts /response.
+	nextCh <- invokeReq{
+		id:       "req-ok",
+		deadline: fmt.Sprintf("%d", time.Now().Add(1500*time.Millisecond).UnixMilli()),
+	}
+	res = <-respCh
+	require.False(t, res.failed)
+	assert.Equal(t, "req-ok", res.id)
+	assert.Equal(t, "null", res.body)
+
+	// 4. Canceling ctx while idle on /next exits cleanly without reporting an error.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "serveLambda did not stop after context cancellation")
+	}
+
+	select {
+	case err := <-errCh:
+		require.FailNow(t, "unexpected error on errCh after clean cancellation", err.Error())
+	default:
+	}
+}
+
+func TestServeLambda_ReportsRuntimeAPIError(t *testing.T) {
+	cfg := &Config{}
+	require.NoError(t, cfg.InitDefault())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	p := &Plugin{
+		config:   cfg,
+		log:      slog.New(slog.DiscardHandler),
+		temporal: &temporal{},
+	}
+
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go p.serveLambda(t.Context(), strings.TrimPrefix(srv.URL, "http://"), errCh, done)
+
+	select {
+	case err := <-errCh:
+		require.ErrorContains(t, err, "status 500")
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "serveLambda did not report Runtime API error on errCh")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "serveLambda did not exit after Runtime API error")
+	}
+}
+
+func TestHandleLambdaWorkflowWorkerStop_DrainDoesNotBlockOrRestart(t *testing.T) {
+	t.Run("stopInvocation clears invocation state, waits for drain, and prevents restart", func(t *testing.T) {
+		cfg := &Config{
+			Lambda: Lambda{
+				GracefulTimeout: 100 * time.Millisecond,
+				ShutdownBuffer:  200 * time.Millisecond,
+			},
+			// Missing interceptor causes an immediate error if restart runs unexpectedly.
+			Interceptors: []string{"must-not-start"},
+		}
+		require.NoError(t, cfg.InitDefault())
+
+		w := &blockingWorker{
+			stopping: make(chan struct{}),
+			release:  make(chan struct{}),
+		}
+		release := sync.OnceFunc(func() { close(w.release) })
+		t.Cleanup(release)
+
+		p := &Plugin{
+			config:       cfg,
+			log:          slog.New(slog.DiscardHandler),
+			lambdaMode:   true,
+			inInvocation: true,
+			temporal: &temporal{
+				workers:    []worker.Worker{w},
+				workerInfo: []*internal.WorkerInfo{{TaskQueue: "default"}},
+			},
+		}
+		p.wwPID.Store(1234)
+
+		eventDone := make(chan error, 1)
+		go func() {
+			eventDone <- p.handleLambdaWorkflowWorkerStop("process exited, pid: 1234")
+		}()
+
+		select {
+		case <-w.stopping:
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "handleLambdaWorkflowWorkerStop did not reach worker drain")
+		}
+
+		stopInvDone := make(chan bool, 1)
+		go func() {
+			stopInvDone <- p.stopInvocation()
+		}()
+
+		require.Eventually(t, func() bool {
+			p.mu.RLock()
+			defer p.mu.RUnlock()
+			return !p.inInvocation
+		}, stopTestTimeout, 5*time.Millisecond)
+
+		select {
+		case stopped := <-stopInvDone:
+			require.FailNow(t, "stopInvocation returned before active drain finished", "stopped: %v", stopped)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		release()
+
+		select {
+		case err := <-eventDone:
+			require.NoError(t, err)
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "handleLambdaWorkflowWorkerStop did not finish after drain")
+		}
+
+		select {
+		case stopped := <-stopInvDone:
+			assert.False(t, stopped)
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "stopInvocation did not finish after drain")
+		}
+
+		p.mu.RLock()
+		assert.Nil(t, p.temporal.workers)
+		assert.False(t, p.inInvocation)
+		p.mu.RUnlock()
+	})
+
+	t.Run("Stop during drain does not block state transition and prevents restart", func(t *testing.T) {
+		cfg := &Config{
+			Lambda: Lambda{
+				GracefulTimeout: 100 * time.Millisecond,
+				ShutdownBuffer:  200 * time.Millisecond,
+			},
+			// Missing interceptor causes an immediate error if restart runs unexpectedly.
+			Interceptors: []string{"must-not-start"},
+		}
+		require.NoError(t, cfg.InitDefault())
+
+		w := &blockingWorker{
+			stopping: make(chan struct{}),
+			release:  make(chan struct{}),
+		}
+		release := sync.OnceFunc(func() { close(w.release) })
+		t.Cleanup(release)
+
+		p := &Plugin{
+			config:       cfg,
+			log:          slog.New(slog.DiscardHandler),
+			stopCh:       make(chan struct{}),
+			lambdaMode:   true,
+			inInvocation: true,
+			temporal: &temporal{
+				workers:    []worker.Worker{w},
+				workerInfo: []*internal.WorkerInfo{{TaskQueue: "default"}},
+			},
+		}
+		p.eventBus, p.id = events.NewEventBus()
+		p.wwPID.Store(1234)
+		stopCh := p.stopCh
+
+		eventDone := make(chan error, 1)
+		go func() {
+			eventDone <- p.handleLambdaWorkflowWorkerStop("process exited, pid: 1234")
+		}()
+
+		select {
+		case <-w.stopping:
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "handleLambdaWorkflowWorkerStop did not reach worker drain")
+		}
+
+		stopDone := make(chan error, 1)
+		go func() {
+			stopDone <- p.Stop(t.Context())
+		}()
+
+		select {
+		case <-stopCh:
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "Stop blocked while handleLambdaWorkflowWorkerStop drained workers")
+		}
+
+		release()
+
+		select {
+		case err := <-eventDone:
+			require.NoError(t, err)
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "handleLambdaWorkflowWorkerStop did not finish after drain")
+		}
+
+		select {
+		case err := <-stopDone:
+			require.NoError(t, err)
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "Stop did not finish after drain")
+		}
+
+		p.mu.RLock()
+		assert.Nil(t, p.temporal.workers)
+		assert.True(t, p.stopped)
+		p.mu.RUnlock()
+	})
+
+	t.Run("stopInvocation releases state lock during worker drain", func(t *testing.T) {
+		w := &blockingWorker{
+			stopping: make(chan struct{}),
+			release:  make(chan struct{}),
+		}
+		release := sync.OnceFunc(func() { close(w.release) })
+		t.Cleanup(release)
+
+		p := &Plugin{
+			log:          slog.New(slog.DiscardHandler),
+			lambdaMode:   true,
+			inInvocation: true,
+			temporal: &temporal{
+				workers: []worker.Worker{w},
+			},
+		}
+
+		stopInvDone := make(chan bool, 1)
+		go func() {
+			stopInvDone <- p.stopInvocation()
+		}()
+
+		select {
+		case <-w.stopping:
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "stopInvocation did not reach worker drain")
+		}
+
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			p.mu.RLock()
+			assert.False(t, p.inInvocation)
+			assert.Nil(t, p.temporal.workers)
+			p.mu.RUnlock()
+		}()
+
+		select {
+		case <-readDone:
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "readers blocked while stopInvocation drained workers")
+		}
+
+		release()
+
+		select {
+		case stopped := <-stopInvDone:
+			assert.False(t, stopped)
+		case <-time.After(stopTestTimeout):
+			require.FailNow(t, "stopInvocation did not finish after drain")
+		}
+	})
+}
+
+func TestStartInvocation_WaitsForActiveReset(t *testing.T) {
+	cfg := &Config{
+		Lambda: Lambda{
+			GracefulTimeout: 100 * time.Millisecond,
+			ShutdownBuffer:  200 * time.Millisecond,
+		},
+	}
+	require.NoError(t, cfg.InitDefault())
+
+	w := &blockingWorker{
+		stopping: make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(w.release) })
+	t.Cleanup(release)
+
+	p := &Plugin{
+		config:     cfg,
+		log:        slog.New(slog.DiscardHandler),
+		codec:      proto.NewCodec(slog.New(slog.DiscardHandler), converter.GetDefaultDataConverter()),
+		stopCh:     make(chan struct{}),
+		wfP:        newStatusTestPool(t, fsm.StateReady),
+		actP:       newStatusTestPool(t, fsm.StateReady),
+		lambdaMode: true,
+		temporal: &temporal{
+			workers: []worker.Worker{w},
+		},
+	}
+
+	resetDone := make(chan error, 1)
+	go func() {
+		resetDone <- p.Reset()
+	}()
+
+	select {
+	case <-w.stopping:
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "Reset did not reach worker stop")
+	}
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- p.startInvocation()
+	}()
+
+	select {
+	case err := <-startDone:
+		require.FailNow(t, "startInvocation returned while Reset was active", "error: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	p.mu.RLock()
+	assert.False(t, p.inInvocation)
+	p.mu.RUnlock()
+
+	release()
+
+	select {
+	case err := <-resetDone:
+		require.Error(t, err)
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "Reset did not finish after worker release")
+	}
+
+	select {
+	case err := <-startDone:
+		require.NoError(t, err)
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "startInvocation did not finish after Reset exited")
+	}
+
+	p.mu.RLock()
+	assert.True(t, p.inInvocation)
+	p.mu.RUnlock()
+}
+
+func TestReset_WaitsForStopInvocationDrain(t *testing.T) {
+	cfg := &Config{
+		Lambda: Lambda{
+			GracefulTimeout: 100 * time.Millisecond,
+			ShutdownBuffer:  200 * time.Millisecond,
+		},
+	}
+	require.NoError(t, cfg.InitDefault())
+	// Set the pool reset timeout to stopTestTimeout so pool resets do not time out under -race.
+	cfg.Activities.ResetTimeout = stopTestTimeout
+
+	wfP := newStatusTestPool(t, fsm.StateReady)
+	actP := newStatusTestPool(t, fsm.StateReady)
+	require.Len(t, wfP.Workers(), 1)
+	require.Len(t, actP.Workers(), 1)
+	wfPIDBefore := wfP.Workers()[0].Pid()
+	actPIDBefore := actP.Workers()[0].Pid()
+
+	w := &blockingWorker{
+		stopping: make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	stopCh := make(chan struct{})
+	p := &Plugin{
+		config:       cfg,
+		log:          slog.New(slog.DiscardHandler),
+		codec:        proto.NewCodec(slog.New(slog.DiscardHandler), converter.GetDefaultDataConverter()),
+		stopCh:       stopCh,
+		wfP:          wfP,
+		actP:         actP,
+		lambdaMode:   true,
+		inInvocation: true,
+		temporal: &temporal{
+			workers: []worker.Worker{w},
+		},
+	}
+	p.wwPID.Store(wfPIDBefore)
+
+	closeStop := sync.OnceFunc(func() { close(stopCh) })
+	release := sync.OnceFunc(func() { close(w.release) })
+	var wg sync.WaitGroup
+	// Register teardown after pool creation so LIFO cleanup stops both goroutines before pool cleanup runs.
+	t.Cleanup(func() {
+		closeStop()
+		release()
+		wg.Wait()
+	})
+
+	stopInvDone := make(chan bool, 1)
+	wg.Go(func() {
+		stopInvDone <- p.stopInvocation()
+	})
+
+	select {
+	case <-w.stopping:
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "stopInvocation did not reach worker drain")
+	}
+
+	resetDone := make(chan error, 1)
+	wg.Go(func() {
+		resetDone <- p.Reset()
+	})
+
+	select {
+	case err := <-resetDone:
+		require.FailNow(t, "Reset finished while stopInvocation drained workers", "error: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	assert.Equal(t, wfPIDBefore, p.wwPID.Load())
+	require.Len(t, wfP.Workers(), 1)
+	assert.Equal(t, wfPIDBefore, wfP.Workers()[0].Pid())
+	require.Len(t, actP.Workers(), 1)
+	assert.Equal(t, actPIDBefore, actP.Workers()[0].Pid())
+
+	release()
+
+	select {
+	case stopped := <-stopInvDone:
+		assert.False(t, stopped)
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "stopInvocation did not finish after worker release")
+	}
+
+	select {
+	case err := <-resetDone:
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(stopTestTimeout):
+		require.FailNow(t, "Reset did not finish after stopInvocation exited")
+	}
+
+	assert.NotEqual(t, wfPIDBefore, p.wwPID.Load())
 }

@@ -7,8 +7,6 @@ toolchain go1.27.4
 require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.3
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
-	github.com/fatih/color v1.19.0
-	github.com/google/uuid v1.6.0
 	github.com/nexus-rpc/sdk-go v0.8.0
 	github.com/roadrunner-server/api-go/v6 v6.1.1
 	github.com/roadrunner-server/config/v6 v6.0.2
@@ -35,7 +33,6 @@ require (
 replace github.com/temporalio/roadrunner-temporal/v6 => ../
 
 require (
-	github.com/aws/aws-lambda-go v1.55.1 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.51.2 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.2 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.34.3 // indirect
@@ -61,6 +58,7 @@ require (
 	github.com/coreos/go-systemd/v22 v22.8.0 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/facebookgo/clock v0.0.0-20150410010913-600d898af40a // indirect
+	github.com/fatih/color v1.19.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
@@ -69,6 +67,7 @@ require (
 	github.com/godbus/dbus/v5 v5.2.4 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
 	github.com/golang/mock v1.7.0-rc.1 // indirect
+	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.4 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.35.0 // indirect
 	github.com/joho/godotenv v1.5.1 // indirect

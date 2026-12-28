@@ -2,7 +2,6 @@ package updates
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"tests/helpers"
 	"time"
@@ -46,23 +45,17 @@ func Test_Updates(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stopCh := make(chan struct{}, 1)
-			wg := &sync.WaitGroup{}
-			wg.Add(1)
-			s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-proto.yaml")
+			s := helpers.NewTestServer(t, "../configs/.rr-proto.yaml")
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
 
 			w, err := s.Client.ExecuteWorkflow(
-				context.Background(),
-				client.StartWorkflowOptions{
-					TaskQueue: "default",
-				},
-				updateGreetWF)
-
+				ctx,
+				client.StartWorkflowOptions{TaskQueue: "default"},
+				updateGreetWF,
+			)
 			require.NoError(t, err)
-			time.Sleep(time.Second)
-
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
 
 			handle, err := s.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 				RunID:        w.GetRunID(),
@@ -74,8 +67,7 @@ func Test_Updates(t *testing.T) {
 			require.NoError(t, err)
 
 			var result any
-
-			err = handle.Get(context.Background(), &result)
+			err = handle.Get(ctx, &result)
 			switch {
 			case tt.wantErr != "":
 				require.ErrorContains(t, err, tt.wantErr)
@@ -87,23 +79,18 @@ func Test_Updates(t *testing.T) {
 				require.Equal(t, tt.want, result)
 			}
 
-			err = s.Client.SignalWorkflow(context.Background(), w.GetID(), w.GetRunID(), exitSig, nil)
-			require.NoError(t, err)
+			require.NoError(t, s.Client.SignalWorkflow(ctx, w.GetID(), w.GetRunID(), exitSig, nil))
+			require.NoError(t, w.Get(ctx, nil))
 
-			time.Sleep(time.Second)
-
-			s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
+			s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
 				return event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
 			})
 
 			if tt.wantActivity {
-				s.AssertContainsEvent(s.Client, t, w, func(event *history.HistoryEvent) bool {
+				s.AssertContainsEvent(t, w, func(event *history.HistoryEvent) bool {
 					return event.EventType == enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED
 				})
 			}
-
-			stopCh <- struct{}{}
-			wg.Wait()
 		})
 	}
 }

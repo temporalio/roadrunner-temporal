@@ -15,7 +15,7 @@ import (
 )
 
 // fakeRuntimeAPI implements the AWS Lambda Runtime API endpoints needed to drive
-// aws-lambda-go one invocation at a time and capture each response or error.
+// the Lambda polling loop one invocation at a time and capture each response or error.
 type fakeRuntimeAPI struct {
 	server   *httptest.Server
 	pending  chan *invocation
@@ -51,9 +51,8 @@ func startFakeRuntimeAPI(t *testing.T) *fakeRuntimeAPI {
 		Listener: listener,
 		Config:   &http.Server{Handler: mux, ReadHeaderTimeout: time.Minute},
 	}
-	// Keep the server open until test process exit because aws-lambda-go calls
-	// log.Fatalf when the /next long-poll fails.
 	api.server.Start()
+	t.Cleanup(api.server.Close)
 
 	t.Setenv("AWS_LAMBDA_RUNTIME_API", strings.TrimPrefix(api.server.URL, "http://"))
 

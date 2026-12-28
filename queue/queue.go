@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
@@ -14,9 +15,9 @@ type MessageQueue struct {
 	queue []*internal.Message
 }
 
-func NewMessageQueue(sedID func() uint64) *MessageQueue {
+func NewMessageQueue(seqID func() uint64) *MessageQueue {
 	return &MessageQueue{
-		SeqID: sedID,
+		SeqID: seqID,
 		queue: make([]*internal.Message, 0, 5),
 	}
 }
@@ -28,9 +29,7 @@ func (mq *MessageQueue) Flush() {
 	mq.mu.Unlock()
 }
 
-// AllocateMessage ..
-// TODO(rustatian) allocate??? -> to sync.Pool
-// Remove this method if flavor of sync.Pool with internal.Message
+// AllocateMessage populates ret with a new sequence ID and command metadata.
 func (mq *MessageQueue) AllocateMessage(cmd any, payloads *common.Payloads, header *common.Header, ret *internal.Message, wfPid int) {
 	ret.ID = mq.SeqID()
 	ret.Command = cmd
@@ -71,8 +70,9 @@ func (mq *MessageQueue) PushError(id uint64, failure *failure.Failure, wfPid int
 	mq.mu.Unlock()
 }
 
+// Messages returns a snapshot copy of the queued messages.
 func (mq *MessageQueue) Messages() []*internal.Message {
 	mq.mu.Lock()
 	defer mq.mu.Unlock()
-	return mq.queue
+	return slices.Clone(mq.queue)
 }

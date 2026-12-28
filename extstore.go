@@ -2,6 +2,7 @@ package rrtemporal
 
 import (
 	"context"
+	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -12,7 +13,10 @@ import (
 	"go.temporal.io/sdk/converter"
 )
 
-const externalStorageDriverS3 string = "s3"
+const (
+	externalStorageDriverS3 string = "s3"
+	awsConfigLoadTimeout           = 30 * time.Second
+)
 
 type ExternalStorage struct {
 	Driver               string     `mapstructure:"driver"`
@@ -41,7 +45,10 @@ func newS3StorageDriver(cfg *S3Storage) (converter.StorageDriver, error) {
 		opts = append(opts, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.Key, cfg.Secret, "")))
 	}
 
-	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
+	ctx, cancel := context.WithTimeout(context.Background(), awsConfigLoadTimeout)
+	defer cancel()
+
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, errors.E(op, err)
 	}

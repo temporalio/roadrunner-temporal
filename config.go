@@ -2,20 +2,22 @@ package rrtemporal
 
 import (
 	"cmp"
-	"crypto/tls"
+	stderr "errors"
+	"io/fs"
 	"net/url"
 	"os"
 	"time"
 
 	"github.com/roadrunner-server/errors"
 	"github.com/roadrunner-server/pool/v2/pool"
+	tclient "go.temporal.io/sdk/client"
 )
 
-// Config of the temporal client and dependent services.
+// Config holds the configuration for the Temporal client and worker pools.
 type Config struct {
 	Metrics                *Metrics     `mapstructure:"metrics"`
 	Activities             *pool.Config `mapstructure:"activities"`
-	TLS                    *TLS         `mapstructure:"tls, omitempty"`
+	TLS                    *TLS         `mapstructure:"tls,omitempty"`
 	Interceptors           []string     `mapstructure:"interceptors"`
 	DataConverters         []string     `mapstructure:"data_converters"`
 	DisableActivityWorkers bool         `mapstructure:"disable_activity_workers"`
@@ -25,16 +27,15 @@ type Config struct {
 	Namespace string `mapstructure:"namespace"`
 	CacheSize int    `mapstructure:"cache_size"`
 
-	// 0 = sdk-go default (60s); out-of-range values are clamped to 1s–60s (see initTemporalClient).
+	// Zero uses the sdk-go default of 60s. Non-zero values outside 1s to 60s are clamped in initTemporalClient.
 	WorkerHeartbeatInterval time.Duration `mapstructure:"worker_heartbeat_interval"`
 
 	ExternalStorage *ExternalStorage `mapstructure:"external_storage"`
 }
 
 const (
-	MetricsTypeSummary string = "summary"
-
-	// metrics types
+	MetricsTypeSummary   string = "summary"
+	metricsTypeHistogram string = "histogram"
 
 	driverPrometheus string = "prometheus"
 	driverStatsd     string = "statsd"
@@ -64,25 +65,22 @@ const (
 	StatsdTagFormatGraphite StatsdTagFormat = "graphite"
 )
 
-// ref:https://github.dev/temporalio/temporal/common/metrics/config.go:79
 type Statsd struct {
-	// The host and port of the statsd server
-	HostPort string `mapstructure:"host_port" validate:"nonzero"`
-	// The prefix to use in reporting to statsd
-	Prefix string `mapstructure:"prefix" validate:"nonzero"`
-	// FlushInterval is the maximum interval for sending packets.
-	// If it is not specified, it defaults to 1 second.
+	// HostPort sets the host and port of the StatsD server.
+	HostPort string `mapstructure:"host_port"`
+	// Prefix sets the metric prefix for StatsD reports.
+	Prefix string `mapstructure:"prefix"`
+	// FlushInterval sets the maximum interval between packets.
+	// If omitted or zero, the StatsD client defaults to 300ms.
 	FlushInterval time.Duration `mapstructure:"flush_interval"`
-	// FlushBytes specifies the maximum udp packet size you wish to send.
-	// If FlushBytes is unspecified, it defaults  to 1432 bytes, which is
-	// considered safe for local traffic.
+	// FlushBytes sets the maximum UDP packet size in bytes.
+	// If omitted or zero, it defaults to 1432 bytes.
 	FlushBytes int `mapstructure:"flush_bytes"`
-	// Tags to pass to the Tally scope options
+	// Tags sets static tags on the Tally scope.
 	Tags map[string]string `mapstructure:"tags"`
-	// TagPrefix ...
+	// TagPrefix is kept for v6 configuration compatibility.
 	TagPrefix string `mapstructure:"tag_prefix"`
-	// TagSeparator allows tags to be appended with a separator. If not specified tag keys and values
-	// are embedded to the stat name directly.
+	// TagSeparator sets the separator used to append tags to the metric name when TagFormat is empty.
 	TagSeparator string `mapstructure:"tag_separator"`
 	// TagFormat selects the tag wire format: datadog, influxdb, or graphite.
 	TagFormat StatsdTagFormat `mapstructure:"tag_format"`
@@ -107,8 +105,6 @@ type TLS struct {
 	AuthType   ClientAuthType `mapstructure:"client_auth_type"`
 	ServerName string         `mapstructure:"server_name"`
 	UseH2C     bool           `mapstructure:"use_h2c"`
-	// auth type
-	auth tls.ClientAuthType
 }
 
 type Lambda struct {
@@ -132,13 +128,8 @@ func (l *Lambda) InitDefaults() error {
 		return errors.E(op, errors.Str("temporal.lambda.shutdown_buffer must not be negative"))
 	}
 
-	if l.GracefulTimeout == 0 {
-		l.GracefulTimeout = defaultLambdaGracefulTimeout
-	}
-
-	if l.ShutdownBuffer == 0 {
-		l.ShutdownBuffer = l.GracefulTimeout + lambdaResponseReserve
-	}
+	l.GracefulTimeout = cmp.Or(l.GracefulTimeout, defaultLambdaGracefulTimeout)
+	l.ShutdownBuffer = cmp.Or(l.ShutdownBuffer, l.GracefulTimeout+lambdaResponseReserve)
 
 	if l.ShutdownBuffer <= l.GracefulTimeout {
 		return errors.E(op, errors.Errorf(
@@ -159,18 +150,16 @@ func (c *Config) InitDefault() error {
 
 	c.Activities.InitDefaults()
 
-	if c.CacheSize == 0 {
-		c.CacheSize = 10000
+	if c.CacheSize < 0 {
+		return errors.E(op, errors.Str("temporal.cache_size must not be negative"))
 	}
 
-	if c.Namespace == "" {
-		c.Namespace = "default"
-	}
+	c.Address = cmp.Or(c.Address, tclient.DefaultHostPort)
+	c.CacheSize = cmp.Or(c.CacheSize, 10000)
+	c.Namespace = cmp.Or(c.Namespace, "default")
 
 	if c.Metrics != nil {
-		if c.Metrics.Driver == "" {
-			c.Metrics.Driver = driverPrometheus
-		}
+		c.Metrics.Driver = cmp.Or(c.Metrics.Driver, driverPrometheus)
 
 		switch c.Metrics.Driver {
 		case driverPrometheus:
@@ -178,17 +167,27 @@ func (c *Config) InitDefault() error {
 				c.Metrics.Prometheus = &Prometheus{}
 			}
 
-			if c.Metrics.Prometheus.Type == "" {
-				c.Metrics.Prometheus.Type = MetricsTypeSummary
+			c.Metrics.Prometheus.Type = cmp.Or(c.Metrics.Prometheus.Type, MetricsTypeSummary)
+			switch c.Metrics.Prometheus.Type {
+			case MetricsTypeSummary, metricsTypeHistogram:
+			default:
+				return errors.E(op, errors.Errorf(
+					"unsupported temporal.metrics.prometheus.type %q: expected summary or histogram",
+					c.Metrics.Prometheus.Type,
+				))
 			}
 
-			if c.Metrics.Prometheus.Address == "" {
-				c.Metrics.Prometheus.Address = "127.0.0.1:9091"
-			}
+			c.Metrics.Prometheus.Address = cmp.Or(c.Metrics.Prometheus.Address, "127.0.0.1:9091")
 
 		case driverStatsd:
 			if c.Metrics.Statsd == nil {
 				c.Metrics.Statsd = &Statsd{}
+			}
+			if c.Metrics.Statsd.FlushInterval < 0 {
+				return errors.E(op, errors.Str("temporal.metrics.statsd.flush_interval must not be negative"))
+			}
+			if c.Metrics.Statsd.FlushBytes < 0 {
+				return errors.E(op, errors.Str("temporal.metrics.statsd.flush_bytes must not be negative"))
 			}
 			c.Metrics.Statsd.HostPort = cmp.Or(c.Metrics.Statsd.HostPort, "127.0.0.1:8125")
 			c.Metrics.Statsd.FlushBytes = cmp.Or(c.Metrics.Statsd.FlushBytes, 1432)
@@ -203,13 +202,23 @@ func (c *Config) InitDefault() error {
 			if c.Metrics.Statsd.TagFormat != StatsdTagFormatDefault && c.Metrics.Statsd.TagSeparator != "" {
 				return errors.E(op, errors.Str("temporal.metrics.statsd.tag_format and temporal.metrics.statsd.tag_separator cannot be set together"))
 			}
+
+		default:
+			return errors.E(op, errors.Errorf(
+				"unsupported temporal.metrics.driver %q: expected prometheus or statsd",
+				c.Metrics.Driver,
+			))
 		}
 	}
 
 	if c.TLS != nil {
+		if (c.TLS.Key == "") != (c.TLS.Cert == "") {
+			return errors.E(op, errors.Str("temporal.tls.key and temporal.tls.cert must be set together"))
+		}
+
 		if c.TLS.Key != "" {
 			if _, err := os.Stat(c.TLS.Key); err != nil {
-				if os.IsNotExist(err) {
+				if stderr.Is(err, fs.ErrNotExist) {
 					return errors.E(op, errors.Errorf("private key file '%s' does not exist", c.TLS.Key))
 				}
 
@@ -219,7 +228,7 @@ func (c *Config) InitDefault() error {
 
 		if c.TLS.Cert != "" {
 			if _, err := os.Stat(c.TLS.Cert); err != nil {
-				if os.IsNotExist(err) {
+				if stderr.Is(err, fs.ErrNotExist) {
 					return errors.E(op, errors.Errorf("public certificate file '%s' does not exist", c.TLS.Cert))
 				}
 
@@ -227,37 +236,18 @@ func (c *Config) InitDefault() error {
 			}
 		}
 
-		// RootCA is optional, but if provided - check it
 		if c.TLS.RootCA != "" {
 			if _, err := os.Stat(c.TLS.RootCA); err != nil {
-				if os.IsNotExist(err) {
+				if stderr.Is(err, fs.ErrNotExist) {
 					return errors.E(op, errors.Errorf("root CA file '%s' does not exist", c.TLS.RootCA))
 				}
 				return errors.E(op, err)
-			}
-
-			// auth type used only for the CA
-			switch c.TLS.AuthType {
-			case NoClientCert:
-				c.TLS.auth = tls.NoClientCert
-			case RequestClientCert:
-				c.TLS.auth = tls.RequestClientCert
-			case RequireAnyClientCert:
-				c.TLS.auth = tls.RequireAnyClientCert
-			case VerifyClientCertIfGiven:
-				c.TLS.auth = tls.VerifyClientCertIfGiven
-			case RequireAndVerifyClientCert:
-				c.TLS.auth = tls.RequireAndVerifyClientCert
-			default:
-				c.TLS.auth = tls.NoClientCert
 			}
 		}
 	}
 
 	if c.ExternalStorage != nil {
-		if c.ExternalStorage.Driver == "" {
-			c.ExternalStorage.Driver = externalStorageDriverS3
-		}
+		c.ExternalStorage.Driver = cmp.Or(c.ExternalStorage.Driver, externalStorageDriverS3)
 
 		if c.ExternalStorage.PayloadSizeThreshold < 0 {
 			return errors.E(op, errors.Str("external_storage.payload_size_threshold must not be negative"))
@@ -287,7 +277,7 @@ func (c *Config) InitDefault() error {
 		}
 	}
 
-	// Validate interceptor names
+	// Validate interceptor names.
 	if len(c.Interceptors) > 0 {
 		seen := make(map[string]struct{}, len(c.Interceptors))
 		for _, name := range c.Interceptors {
@@ -301,7 +291,7 @@ func (c *Config) InitDefault() error {
 		}
 	}
 
-	// Validate data converter encodings
+	// Validate data converter encodings.
 	if len(c.DataConverters) > 0 {
 		seen := make(map[string]struct{}, len(c.DataConverters))
 		for _, encoding := range c.DataConverters {

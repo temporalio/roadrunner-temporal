@@ -1,9 +1,11 @@
 package rrtemporal
 
 import (
+	"io"
 	"log/slog"
 	"math"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -349,13 +351,15 @@ func TestStatsdReporter_Histograms(t *testing.T) {
 
 			rep := newStatsdReporter(st, tc.tagFormat, "", slog.New(slog.DiscardHandler))
 
-			rep.ReportHistogramValueSamples("val_hist", tc.tags, tally.ValueBuckets{0, 10}, -math.MaxFloat64, 0, 2)
-			rep.ReportHistogramValueSamples("val_hist", tc.tags, tally.ValueBuckets{0, 10}, 0, 10, 1)
-			rep.ReportHistogramValueSamples("val_hist", tc.tags, tally.ValueBuckets{0, 10}, 10, math.MaxFloat64, 3)
+			valHist := rep.AllocateHistogram("val_hist", tc.tags, tally.ValueBuckets{0, 10})
+			valHist.ValueBucket(-math.MaxFloat64, 0).ReportSamples(2)
+			valHist.ValueBucket(0, 10).ReportSamples(1)
+			valHist.ValueBucket(10, math.MaxFloat64).ReportSamples(3)
 
-			rep.ReportHistogramDurationSamples("dur_hist", tc.tags, tally.DurationBuckets{0, 100 * time.Millisecond}, time.Duration(math.MinInt64), 0, 2)
-			rep.ReportHistogramDurationSamples("dur_hist", tc.tags, tally.DurationBuckets{0, 100 * time.Millisecond}, 0, 100*time.Millisecond, 1)
-			rep.ReportHistogramDurationSamples("dur_hist", tc.tags, tally.DurationBuckets{0, 100 * time.Millisecond}, 100*time.Millisecond, time.Duration(math.MaxInt64), 3)
+			durHist := rep.AllocateHistogram("dur_hist", tc.tags, tally.DurationBuckets{0, 100 * time.Millisecond})
+			durHist.DurationBucket(time.Duration(math.MinInt64), 0).ReportSamples(2)
+			durHist.DurationBucket(0, 100*time.Millisecond).ReportSamples(1)
+			durHist.DurationBucket(100*time.Millisecond, time.Duration(math.MaxInt64)).ReportSamples(3)
 
 			require.NoError(t, rep.Close())
 
@@ -399,4 +403,153 @@ func TestInitMetrics_StatsdHandler(t *testing.T) {
 		"temporal.latency:15|ms|#env:test,queue:default",
 	}
 	require.ElementsMatch(t, want, capUDP.wait(t))
+}
+
+func TestInitMetrics_PrometheusLifecycleAndBindError(t *testing.T) {
+	var lc net.ListenConfig
+	occupied, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := occupied.Addr().String()
+	t.Cleanup(func() { _ = occupied.Close() })
+
+	cfg := &Config{
+		Metrics: &Metrics{
+			Driver: driverPrometheus,
+			Prometheus: &Prometheus{
+				Address: addr,
+				Type:    MetricsTypeSummary,
+				Prefix:  "samples",
+			},
+		},
+	}
+	require.NoError(t, cfg.InitDefault())
+
+	// Occupied port must fail synchronously during initMetrics.
+	_, _, err = initMetrics(cfg, slog.New(slog.DiscardHandler))
+	require.Error(t, err)
+
+	// Free the port, initialize Prometheus metrics, scrape /metrics, then close and re-bind.
+	require.NoError(t, occupied.Close())
+
+	mh, closer, err := initMetrics(cfg, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+
+	mh.WithTags(map[string]string{"task_queue": "my-queue"}).Counter("temporal_worker_start").Inc(1)
+
+	var body string
+	require.Eventually(t, func() bool {
+		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/metrics", nil)
+		if reqErr != nil {
+			return false
+		}
+		resp, getErr := http.DefaultClient.Do(req)
+		if getErr != nil {
+			return false
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return false
+		}
+		body = string(b)
+		return strings.Contains(body, `samples_temporal_worker_start{task_queue="my_queue"} 1`)
+	}, 3*time.Second, 50*time.Millisecond)
+
+	// Preserve existing v6 Prometheus naming and sanitizer behavior.
+	assert.NotContains(t, body, "samples_temporal_worker_start_total")
+
+	require.NoError(t, closer.Close())
+
+	// Closing must release the TCP listener so the address can be bound again immediately.
+	rebound, err := lc.Listen(t.Context(), "tcp", addr)
+	require.NoError(t, err)
+	require.NoError(t, rebound.Close())
+}
+
+type noopStatter struct {
+	statsd.Statter
+	lastStat string
+	lastTags []statsd.Tag
+}
+
+func (n *noopStatter) Inc(_ string, _ int64, _ float32, _ ...statsd.Tag) error { return nil }
+
+func (n *noopStatter) Gauge(_ string, _ int64, _ float32, _ ...statsd.Tag) error { return nil }
+
+func (n *noopStatter) TimingDuration(stat string, _ time.Duration, _ float32, tags ...statsd.Tag) error {
+	n.lastStat = stat
+	n.lastTags = tags
+	return nil
+}
+
+func (n *noopStatter) Close() error { return nil }
+
+func TestStatsdCachedTimer_ZeroAllocsAfterAllocate(t *testing.T) {
+	cases := []struct {
+		name         string
+		tagFormat    StatsdTagFormat
+		tagSeparator string
+		wantStat     string
+		wantTags     []statsd.Tag
+	}{
+		{
+			name:      "default_embedded",
+			tagFormat: StatsdTagFormatDefault,
+			wantStat:  "temporal.latency.a.1.env.prod.z.9",
+		},
+		{
+			name:         "legacy_separator",
+			tagFormat:    StatsdTagFormatDefault,
+			tagSeparator: ",",
+			wantStat:     "temporal.latency,a=1,env=prod,z=9",
+		},
+		{
+			name:      "datadog_tags",
+			tagFormat: StatsdTagFormatDatadog,
+			wantStat:  "temporal.latency",
+			wantTags:  []statsd.Tag{{"a", "1"}, {"env", "prod"}, {"z", "9"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &noopStatter{}
+			rep := newStatsdReporter(st, tc.tagFormat, tc.tagSeparator, slog.New(slog.DiscardHandler))
+			scope, closer := tally.NewRootScope(tally.ScopeOptions{
+				Prefix:         "temporal",
+				Tags:           map[string]string{"env": "prod"},
+				CachedReporter: rep,
+			}, 0)
+			defer func() { _ = closer.Close() }()
+
+			timer := scope.Tagged(map[string]string{"z": "9", "a": "1"}).Timer("latency")
+			timer.Record(25 * time.Millisecond)
+
+			assert.Equal(t, tc.wantStat, st.lastStat)
+			assert.Equal(t, tc.wantTags, st.lastTags)
+
+			allocs := testing.AllocsPerRun(100, func() {
+				timer.Record(25 * time.Millisecond)
+			})
+			assert.Zero(t, allocs, "cached timer record must not allocate when reporting")
+		})
+	}
+}
+
+func BenchmarkStatsdCachedTimer(b *testing.B) {
+	st := &noopStatter{}
+	rep := newStatsdReporter(st, StatsdTagFormatDatadog, "", slog.New(slog.DiscardHandler))
+	scope, closer := tally.NewRootScope(tally.ScopeOptions{
+		Prefix:         "temporal",
+		Tags:           map[string]string{"env": "prod"},
+		CachedReporter: rep,
+	}, 0)
+	defer func() { _ = closer.Close() }()
+
+	timer := scope.Tagged(map[string]string{"task_queue": "default", "operation": "PollWorkflowTaskQueue"}).Timer("request_latency")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		timer.Record(25 * time.Millisecond)
+	}
 }

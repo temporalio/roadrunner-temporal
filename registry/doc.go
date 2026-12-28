@@ -1,3 +1,3 @@
-// Package registry provides an ID registry for tracking child workflow IDs,
-// enabling access to child workflow identifiers after they become available via callback results.
+// Package registry provides a generic uint64-keyed result registry for asynchronous callback delivery,
+// such as child workflow execution identifiers and Nexus operation start tokens.
 package registry

@@ -4,12 +4,13 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"sync"
 	"testing"
 	"tests/helpers"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 )
 
@@ -24,31 +25,26 @@ func Test_SimpleWorkflowMetrics(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stopCh := make(chan struct{}, 1)
-			wg := &sync.WaitGroup{}
-			wg.Add(1)
-
-			s := helpers.NewTestServer(t, stopCh, wg, tt.config)
+			s := helpers.NewTestServer(t, tt.config)
 
 			w, err := s.Client.ExecuteWorkflow(
-				context.Background(),
-				client.StartWorkflowOptions{
-					TaskQueue: "default",
-				},
+				t.Context(),
+				client.StartWorkflowOptions{TaskQueue: "default"},
 				"WithChildStubWorkflow",
 				"Hello World",
 			)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 
 			var result string
-			assert.NoError(t, w.Get(context.Background(), &result))
+			require.NoError(t, w.Get(t.Context(), &result))
 			assert.Equal(t, "Child: CHILD HELLO WORLD", result)
 
-			we, err := s.Client.DescribeWorkflowExecution(context.Background(), w.GetID(), w.GetRunID())
-			assert.NoError(t, err)
+			we, err := s.Client.DescribeWorkflow(t.Context(), w.GetID(), w.GetRunID())
+			require.NoError(t, err)
+			assert.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, we.Status)
 
-			metrics, err := get()
-			assert.NoError(t, err)
+			metrics, err := scrapePrometheusMetrics(t.Context())
+			require.NoError(t, err)
 
 			assert.Contains(t, metrics, "request_attempt")
 			assert.Contains(t, metrics, "schedule_to_start_latency")
@@ -68,69 +64,59 @@ func Test_SimpleWorkflowMetrics(t *testing.T) {
 			assert.Contains(t, metrics, "workflow_task_queue_poll_succeed")
 			assert.Contains(t, metrics, "workflow_task_replay_latency")
 			assert.Contains(t, metrics, "workflow_task_schedule_to_start_latency")
-
-			assert.Equal(t, "Completed", we.WorkflowExecutionInfo.Status.String())
-			stopCh <- struct{}{}
-			wg.Wait()
 		})
 	}
 }
 
 func Test_SimpleWorkflowMetricsStatsdNewDriver(t *testing.T) {
-	stopCh := make(chan struct{}, 1)
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-
-	s := helpers.NewTestServer(t, stopCh, wg, "../configs/.rr-metrics-statsd.yaml")
+	s := helpers.NewTestServer(t, "../configs/.rr-metrics-statsd.yaml")
 
 	w, err := s.Client.ExecuteWorkflow(
-		context.Background(),
-		client.StartWorkflowOptions{
-			TaskQueue: "default",
-		},
+		t.Context(),
+		client.StartWorkflowOptions{TaskQueue: "default"},
 		"WithChildStubWorkflow",
 		"Hello World",
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	var result string
-	assert.NoError(t, w.Get(context.Background(), &result))
+	require.NoError(t, w.Get(t.Context(), &result))
 	assert.Equal(t, "Child: CHILD HELLO WORLD", result)
 
-	we, err := s.Client.DescribeWorkflowExecution(context.Background(), w.GetID(), w.GetRunID())
-	assert.NoError(t, err)
+	we, err := s.Client.DescribeWorkflow(t.Context(), w.GetID(), w.GetRunID())
+	require.NoError(t, err)
+	assert.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, we.Status)
 
-	time.Sleep(time.Second * 2)
-	metrics, err := helpers.GetStatsd(t.Context())
-	assert.NoError(t, err)
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		metrics, statsErr := helpers.GetStatsd(t.Context())
+		require.NoError(collect, statsErr)
 
-	assert.Contains(t, metrics, "request_attempt")
-	assert.Contains(t, metrics, "long_request_attempt")
-	assert.Contains(t, metrics, "poller_start")
-	assert.Contains(t, metrics, "worker_start")
-	assert.Contains(t, metrics, "workflow_task_queue_poll_succeed")
-
-	assert.Equal(t, "Completed", we.WorkflowExecutionInfo.Status.String())
-	stopCh <- struct{}{}
-	wg.Wait()
+		assert.Contains(collect, metrics, "request_attempt")
+		assert.Contains(collect, metrics, "long_request_attempt")
+		assert.Contains(collect, metrics, "poller_start")
+		assert.Contains(collect, metrics, "worker_start")
+		assert.Contains(collect, metrics, "workflow_task_queue_poll_succeed")
+	}, 15*time.Second, 200*time.Millisecond)
 }
 
-// get request and return body
-func get() (string, error) {
-	r, err := http.Get("http://127.0.0.1:9095/metrics") //nolint:noctx
+func scrapePrometheusMetrics(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9095/metrics", nil)
 	if err != nil {
 		return "", err
 	}
+
+	r, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_ = r.Body.Close()
+	}()
 
 	b, err := io.ReadAll(r.Body)
 	if err != nil {
 		return "", err
 	}
 
-	err = r.Body.Close()
-	if err != nil {
-		return "", err
-	}
-	// unsafe
-	return string(b), err
+	return string(b), nil
 }

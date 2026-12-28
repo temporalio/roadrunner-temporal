@@ -2,10 +2,10 @@ package aggregatedpool
 
 import (
 	"context"
+	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
-
-	"log/slog"
 
 	"github.com/roadrunner-server/errors"
 	"github.com/temporalio/roadrunner-temporal/v6/api"
@@ -21,16 +21,18 @@ const (
 	RrWorkflowsMetricName string = "rr_workflows_pool_queue_size"
 )
 
+// Activity dispatches Temporal activity tasks to the RoadRunner activity pool.
 type Activity struct {
 	codec   api.Codec
 	pool    api.Pool
 	log     *slog.Logger
-	seqID   uint64
+	seqID   atomic.Uint64
 	running sync.Map
 
 	disableActivityWorkers bool
 }
 
+// NewActivityDefinition constructs an Activity executor backed by pool p.
 func NewActivityDefinition(ac api.Codec, p api.Pool, log *slog.Logger, disableActivityWorkers bool) *Activity {
 	return &Activity{
 		log:                    log,
@@ -40,6 +42,7 @@ func NewActivityDefinition(ac api.Codec, p api.Pool, log *slog.Logger, disableAc
 	}
 }
 
+// GetActivityContext returns the active execution context for taskToken.
 func (a *Activity) GetActivityContext(taskToken []byte) (context.Context, error) {
 	const op = errors.Op("activity_pool_get_activity_context")
 	c, ok := a.running.Load(string(taskToken))
@@ -55,71 +58,45 @@ func (a *Activity) execute(ctx context.Context, args *commonpb.Payloads) (*commo
 
 	heartbeatDetails := &commonpb.Payloads{}
 	if tActivity.HasHeartbeatDetails(ctx) {
-		err := tActivity.GetHeartbeatDetails(ctx, &heartbeatDetails)
-		if err != nil {
+		if err := tActivity.GetHeartbeatDetails(ctx, &heartbeatDetails); err != nil {
 			return nil, errors.E(op, err)
 		}
 	}
 
-	var info = tActivity.GetInfo(ctx)
+	info := tActivity.GetInfo(ctx)
 	key := string(info.TaskToken)
 	a.running.Store(key, ctx)
-	mh := tActivity.GetMetricsHandler(ctx)
-	// if the mh is not nil, record the RR metric
-	if mh != nil {
+	defer a.running.Delete(key)
+
+	if mh := tActivity.GetMetricsHandler(ctx); mh != nil {
 		mh.Gauge(RrMetricName).Update(float64(a.pool.QueueSize()))
 		defer mh.Gauge(RrMetricName).Update(float64(a.pool.QueueSize()))
 	}
 
-	var msg = &internal.Message{
-		ID: atomic.AddUint64(&a.seqID, 1),
+	payloads := args
+	if len(heartbeatDetails.Payloads) != 0 {
+		// Copy into a new Payloads message to handle nil args and avoid mutating caller input.
+		payloads = &commonpb.Payloads{
+			Payloads: slices.Concat(args.GetPayloads(), heartbeatDetails.Payloads),
+		}
+	}
+
+	msg := &internal.Message{
+		ID: a.seqID.Add(1),
 		Command: internal.InvokeActivity{
 			Name:             info.ActivityType.Name,
 			Info:             info,
 			HeartbeatDetails: len(heartbeatDetails.Payloads),
 		},
-		Payloads: args,
+		Payloads: payloads,
 		Header:   api.ActivityHeadersFromCtx(ctx),
 	}
 
-	if len(heartbeatDetails.Payloads) != 0 {
-		msg.Payloads.Payloads = append(msg.Payloads.Payloads, heartbeatDetails.Payloads...)
-	}
-
-	pl := getPld()
-	defer putPld(pl)
-
-	err := a.codec.Encode(
-		&internal.Context{
-			TaskQueue: info.TaskQueue,
-		}, pl, msg)
+	retPld, err := execSingleMessage(ctx, op, a.codec, a.pool, info.TaskQueue, msg, errActivityWorkerEmptyResponse, "invalid activity worker response")
 	if err != nil {
 		return nil, err
 	}
 
-	ch := make(chan struct{}, 1)
-	result, err := a.pool.Exec(ctx, pl, ch)
-	a.running.Delete(key)
-	if err != nil {
-		return nil, errors.E(op, err)
-	}
-
-	r, err := readResponse(result, ch, "activity worker empty response")
-	if err != nil {
-		return nil, errors.E(op, err)
-	}
-
-	out := make([]*internal.Message, 0, 2)
-	err = a.codec.Decode(r, &out)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(out) != 1 {
-		return nil, errors.E(op, errors.Str("invalid activity worker response"))
-	}
-
-	retPld := out[0]
 	if retPld.Failure != nil {
 		if retPld.Failure.Message == doNotCompleteOnReturn {
 			return nil, tActivity.ErrResultPending

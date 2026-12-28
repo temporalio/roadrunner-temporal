@@ -10,7 +10,8 @@ temporal:
   address: "127.0.0.1:7233"
   cache_size: 10
   interceptors:
-    - "temporal_test.interceptor_plugin"
+    - "temporal_test.second_interceptor"
+    - "temporal_test.first_interceptor"
   activities:
     num_workers: 4
 

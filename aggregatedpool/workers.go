@@ -1,14 +1,14 @@
 package aggregatedpool
 
 import (
+	"cmp"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
+	"uuid"
 
-	"log/slog"
-
-	"github.com/google/uuid"
 	"github.com/roadrunner-server/errors"
 	"github.com/temporalio/roadrunner-temporal/v6/api"
 	"github.com/temporalio/roadrunner-temporal/v6/internal"
@@ -23,18 +23,16 @@ import (
 
 const tq = "taskqueue"
 
-// ResolveInterceptors returns the list of WorkerInterceptors to apply.
-// The built-in header context-bridging interceptor is always first.
-// When enabledOrder is non-empty, only those named interceptors are used (in the specified order);
-// an error is returned if any name is not found in the map.
-// When enabledOrder is empty, all collected interceptors are applied.
+// ResolveInterceptors returns the WorkerInterceptors to apply.
+// The built-in header context-bridging interceptor runs last (innermost) so it captures
+// headers written by user interceptors before the SDK strips them.
+// When enabledOrder is non-empty, only those named interceptors run in that order.
+// When enabledOrder is empty, all registered interceptors run in sorted key order.
 func ResolveInterceptors(
 	interceptors map[string]api.Interceptor,
 	enabledOrder []string,
 ) ([]sdkinterceptor.WorkerInterceptor, error) {
-	// +1 for the built-in interceptor at position 0
-	result := make([]sdkinterceptor.WorkerInterceptor, 1, max(len(enabledOrder), len(interceptors))+1)
-	result[0] = NewWorkerInterceptor()
+	result := make([]sdkinterceptor.WorkerInterceptor, 0, max(len(enabledOrder), len(interceptors))+1)
 
 	if len(enabledOrder) > 0 {
 		for _, name := range enabledOrder {
@@ -49,19 +47,19 @@ func ResolveInterceptors(
 			result = append(result, intcpt.WorkerInterceptor())
 		}
 	} else {
-		for _, intcpt := range interceptors {
-			result = append(result, intcpt.WorkerInterceptor())
+		for _, name := range slices.Sorted(maps.Keys(interceptors)) {
+			result = append(result, interceptors[name].WorkerInterceptor())
 		}
 	}
 
+	result = append(result, NewWorkerInterceptor())
 	return result, nil
 }
 
-// ResolveDataConverters returns the list of custom PayloadConverters to apply.
-// When both inputs are empty, nil, nil is returned (no custom converters needed).
-// When enabledOrder is non-empty, only those converters are used (in the specified order);
-// an error is returned if any encoding is not found in the map.
-// When enabledOrder is empty, all collected converters are applied.
+// ResolveDataConverters returns the custom PayloadConverters to apply.
+// When both inputs are empty, it returns nil, nil.
+// When enabledOrder is non-empty, only those converters run in that order.
+// When enabledOrder is empty, all registered converters run in sorted encoding order.
 func ResolveDataConverters(
 	converters map[string]converter.PayloadConverter,
 	enabledOrder []string,
@@ -81,14 +79,18 @@ func ResolveDataConverters(
 		return result, nil
 	}
 
-	return slices.Collect(maps.Values(converters)), nil
+	if len(converters) == 0 {
+		return nil, nil
+	}
+
+	result := make([]converter.PayloadConverter, 0, len(converters))
+	for _, encoding := range slices.Sorted(maps.Keys(converters)) {
+		result = append(result, converters[encoding])
+	}
+	return result, nil
 }
 
-// registerWorkflow runs the SDK workflow registration and converts any panic it raises
-// into a normal error. The Temporal SDK panics (rather than returning an error) on
-// invalid registration config; because RR's config comes from the PHP worker at
-// runtime, that must fail worker init cleanly instead of crashing the process. No
-// SDK-internal condition is mirrored, so nothing here needs to track SDK changes.
+// registerWorkflow runs workflow registration and converts any SDK panic into an error.
 func registerWorkflow(register func(), name, taskQueue string) (err error) {
 	defer func() {
 		r := recover()
@@ -97,9 +99,6 @@ func registerWorkflow(register func(), name, taskQueue string) (err error) {
 		}
 
 		op := errors.Op("temporal_register_workflow")
-		// Best-effort friendly hint for the common case (missing versioning behavior).
-		// Purely cosmetic: if the SDK reworks this message we still return the generic
-		// error below, so correctness never depends on the matched string.
 		if msg, ok := r.(string); ok && strings.Contains(msg, "versioning behavior") {
 			err = errors.E(op, errors.Errorf("workflow %q on task queue %q has no versioning behavior set while worker versioning is enabled; set a VersioningBehavior on the workflow or a DefaultVersioningBehavior on the worker", name, taskQueue))
 			return
@@ -112,21 +111,26 @@ func registerWorkflow(register func(), name, taskQueue string) (err error) {
 	return nil
 }
 
-// registerNexusService recovers panics from SDK Nexus service registration and returns an error.
-func registerNexusService(register func(), service, taskQueue string) (err error) {
+func recoverRegistration(op errors.Op, kind, name, taskQueue string, register func()) (err error) {
 	defer func() {
-		r := recover()
-		if r == nil {
-			return
+		if r := recover(); r != nil {
+			err = errors.E(op, errors.Errorf("failed to register %s %q on task queue %q: %v", kind, name, taskQueue, r))
 		}
-
-		err = errors.E(errors.Op("temporal_register_nexus_service"), errors.Errorf("failed to register nexus service %q on task queue %q: %v", service, taskQueue, r))
 	}()
 
 	register()
 	return nil
 }
 
+func registerActivity(register func(), name, taskQueue string) error {
+	return recoverRegistration(errors.Op("temporal_register_activity"), "activity", name, taskQueue, register)
+}
+
+func registerNexusService(register func(), service, taskQueue string) error {
+	return recoverRegistration(errors.Op("temporal_register_nexus_service"), "nexus service", service, taskQueue, register)
+}
+
+// TemporalWorkers creates Temporal workers for every WorkerInfo entry without mutating wi.
 func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandler, wi []*internal.WorkerInfo, log *slog.Logger, tc temporalClient.Client, interceptors map[string]api.Interceptor, configuredInterceptors []string) ([]worker.Worker, error) {
 	resolved, err := ResolveInterceptors(interceptors, configuredInterceptors)
 	if err != nil {
@@ -139,42 +143,33 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandle
 		workerInfo := wi[i]
 		log.Debug("worker info", "worker_info", workerInfo)
 
-		if workerInfo.TaskQueue == "" {
-			workerInfo.TaskQueue = temporalClient.DefaultNamespace
-		}
+		taskQueue := cmp.Or(workerInfo.TaskQueue, temporalClient.DefaultNamespace)
 
-		if workerInfo.Options.Identity == "" {
-			workerInfo.Options.Identity = fmt.Sprintf(
+		opts := workerInfo.Options
+		if opts.Identity == "" {
+			opts.Identity = fmt.Sprintf(
 				"roadrunner:%s:%s",
-				workerInfo.TaskQueue,
-				uuid.NewString(),
+				taskQueue,
+				uuid.New().String(),
 			)
 		}
+		opts.Interceptors = slices.Concat(opts.Interceptors, resolved)
+		opts.SysInfoProvider = sysinfo.SysInfoProvider()
 
-		workerInfo.Options.Interceptors = append(workerInfo.Options.Interceptors, resolved...)
-
-		// CPU/memory source for worker heartbeats (Temporal UI "Resource Utilization").
-		// The provider is a process-wide singleton shared by all task queues and is only
-		// queried when a heartbeat fires.
-		workerInfo.Options.SysInfoProvider = sysinfo.SysInfoProvider()
-
-		wrk := worker.New(tc, workerInfo.TaskQueue, workerInfo.Options)
+		wrk := worker.New(tc, taskQueue, opts)
 		dynamicWorkflowRegistered := false
 
 		for _, wf := range workerInfo.Workflows {
-			// A dynamic workflow is the catch-all: register it via
-			// RegisterDynamicWorkflow (not by name) so it handles any workflow
-			// type that has no statically registered handler.
 			if wf.Dynamic {
 				if dynamicWorkflowRegistered {
 					return nil, errors.E(
 						errors.Op("temporal_workers"),
-						errors.Errorf("multiple dynamic workflows configured on task queue %q", workerInfo.TaskQueue),
+						errors.Errorf("multiple dynamic workflows configured on task queue %q", taskQueue),
 					)
 				}
 
 				// Set LoadDynamicRuntimeOptions only when a behavior is declared.
-				// A callback that returns VersioningBehaviorUnspecified overrides DefaultVersioningBehavior in the Temporal Go SDK.
+				// Returning VersioningBehaviorUnspecified overrides DefaultVersioningBehavior in sdk-go.
 				options := workflow.DynamicRegisterOptions{}
 				if behavior := wf.VersioningBehavior; behavior != workflow.VersioningBehaviorUnspecified {
 					options.LoadDynamicRuntimeOptions = func(workflow.LoadDynamicRuntimeOptionsDetails) (workflow.DynamicRuntimeOptions, error) {
@@ -182,70 +177,69 @@ func TemporalWorkers(wDef *Workflow, actDef *Activity, nexusHandler *NexusHandle
 					}
 				}
 
-				err := registerWorkflow(func() {
+				if err = registerWorkflow(func() {
 					wrk.RegisterDynamicWorkflow(wDef, options)
-				}, wf.Name, workerInfo.TaskQueue)
-				if err != nil {
+				}, wf.Name, taskQueue); err != nil {
 					return nil, err
 				}
 				dynamicWorkflowRegistered = true
 
-				log.Debug("dynamic workflow registered", tq, workerInfo.TaskQueue, "workflow name", wf.Name, "versioning_behavior", int(wf.VersioningBehavior))
-
+				log.Debug("dynamic workflow registered", tq, taskQueue, "workflow name", wf.Name, "versioning_behavior", int(wf.VersioningBehavior))
 				continue
 			}
 
-			err := registerWorkflow(func() {
+			if err = registerWorkflow(func() {
 				wrk.RegisterWorkflowWithOptions(wDef, workflow.RegisterOptions{
 					Name:                          wf.Name,
 					VersioningBehavior:            wf.VersioningBehavior,
 					DisableAlreadyRegisteredCheck: false,
 				})
-			}, wf.Name, workerInfo.TaskQueue)
-			if err != nil {
+			}, wf.Name, taskQueue); err != nil {
 				return nil, err
 			}
 
-			log.Debug("workflow registered", tq, workerInfo.TaskQueue, "workflow name", wf.Name, "versioning_behavior", int(wf.VersioningBehavior))
+			log.Debug("workflow registered", tq, taskQueue, "workflow name", wf.Name, "versioning_behavior", int(wf.VersioningBehavior))
 		}
 
 		if actDef.disableActivityWorkers {
-			log.Debug("activity workers disabled", tq, workerInfo.TaskQueue)
+			log.Debug("activity workers disabled", tq, taskQueue)
 			if len(workerInfo.NexusServices) > 0 {
-				log.Warn("activity workers disabled; skipping nexus services", tq, workerInfo.TaskQueue, "count", len(workerInfo.NexusServices))
+				log.Warn("activity workers disabled; skipping nexus services", tq, taskQueue, "count", len(workerInfo.NexusServices))
 			}
-			// add worker to the pool without activities
 			workers = append(workers, wrk)
 			continue
 		}
 
 		for _, activity := range workerInfo.Activities {
-			wrk.RegisterActivityWithOptions(actDef.execute, tActivity.RegisterOptions{
-				Name:                          activity.Name,
-				DisableAlreadyRegisteredCheck: false,
-				SkipInvalidStructFunctions:    false,
-			})
+			if err = registerActivity(func() {
+				wrk.RegisterActivityWithOptions(actDef.execute, tActivity.RegisterOptions{
+					Name:                          activity.Name,
+					DisableAlreadyRegisteredCheck: false,
+					SkipInvalidStructFunctions:    false,
+				})
+			}, activity.Name, taskQueue); err != nil {
+				return nil, err
+			}
 
-			log.Debug("activity registered", tq, workerInfo.TaskQueue, "workflow name", activity.Name)
+			log.Debug("activity registered", tq, taskQueue, "activity name", activity.Name)
 		}
+
 		if nexusHandler != nil && len(workerInfo.NexusServices) > 0 {
 			for _, ns := range workerInfo.NexusServices {
-				svc, err := nexusHandler.CreateNexusService(workerInfo.TaskQueue, ns.Name, ns.Operations)
-				if err != nil {
-					return nil, errors.E(errors.Op("temporal_register_nexus_service"), err)
+				svc, createErr := nexusHandler.CreateNexusService(taskQueue, ns.Name, ns.Operations)
+				if createErr != nil {
+					return nil, errors.E(errors.Op("temporal_register_nexus_service"), createErr)
 				}
-				err = registerNexusService(func() {
+				if err = registerNexusService(func() {
 					wrk.RegisterNexusService(svc)
-				}, ns.Name, workerInfo.TaskQueue)
-				if err != nil {
+				}, ns.Name, taskQueue); err != nil {
 					return nil, err
 				}
 
-				log.Debug("nexus service registered", tq, workerInfo.TaskQueue, "service", ns.Name, "ops", ns.Operations)
+				log.Debug("nexus service registered", tq, taskQueue, "service", ns.Name, "ops", ns.Operations)
 			}
 		}
 
-		// add worker to the pool
 		workers = append(workers, wrk)
 	}
 

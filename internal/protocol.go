@@ -1,6 +1,11 @@
 package internal
 
 import (
+	"bytes"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"strconv"
 	"strings"
 	"time"
 
@@ -77,149 +82,149 @@ const (
 type TypedSearchAttributeOperation string
 
 const (
-	TypedSearchAttributeOperationSet   TypedSearchAttributeOperation = "set"
 	TypedSearchAttributeOperationUnset TypedSearchAttributeOperation = "unset"
 )
 
-// Context provides worker information about currently. Context can be empty for server-level commands.
+// Context provides metadata for a message batch. It can be empty for server-level commands.
 type Context struct {
-	// TaskQueue associates the message batch with the specific task queue in an underlying worker.
+	// TaskQueue associates the message batch with a task queue on the worker.
 	TaskQueue string `json:"taskQueue,omitempty"`
-	// TickTime associated current or historical time with message batch.
+	// TickTime associates the current or historical time with the message batch.
 	TickTime string `json:"tickTime,omitempty"`
-	// Replay indicates that the current message batch is historical.
-	Replay bool `json:"replay,omitempty"`
-	// History
-	HistoryLen int `json:"history_length,omitempty"`
-	// HistorySize returns the current byte size of history when called.
-	// This value may change throughout the life of the workflow.
-	HistorySize int `json:"history_size,omitempty"`
-	// RoadRunner run ID
+	// Replay reports whether the current message batch is replaying history.
+	Replay bool `json:"replay,omitzero"`
+	// HistoryLen is the current workflow history event count.
+	HistoryLen int `json:"history_length,omitzero"`
+	// HistorySize is the current byte size of workflow history.
+	HistorySize int `json:"history_size,omitzero"`
+	// RrID is the RoadRunner workflow process identifier.
 	RrID string `json:"rr_id"`
-	// GetContinueAsNewSuggested returns true if the server is configured to suggest 'continue as new',
-	// and it is suggested.
-	// This value may change throughout the life of the workflow.
+	// ContinueAsNewSuggested reports whether the server suggests Continue-As-New.
 	ContinueAsNewSuggested bool `json:"continue_as_new_suggested"`
 }
 
-// Message used to exchange the send commands and receive responses from underlying workers.
+// Message exchanges commands, responses, and failures with underlying workers.
 type Message struct {
-	// ID contains ID of the command, response or error.
-	ID                uint64 `json:"id"`
-	WorkflowWorkerPID int    `json:"workflow_worker_pid,omitempty"`
-	// Command of the message in unmarshalled form. Pointer.
-	Command any `json:"command,omitempty"`
-	// Failure associated with command id.
-	Failure *failure.Failure `json:"failure,omitempty"`
-	// Payloads contain message-specific payloads in binary format.
-	Payloads *commonpb.Payloads `json:"payloads,omitempty"`
-	// Header
-	Header *commonpb.Header `json:"header,omitempty"`
+	// ID identifies the command, response, or failure.
+	ID                uint64
+	WorkflowWorkerPID int
+	// Command holds the unmarshaled command value.
+	Command any
+	// Failure holds the failure associated with ID.
+	Failure *failure.Failure
+	// Payloads holds message payloads in binary format.
+	Payloads *commonpb.Payloads
+	// Header holds Temporal headers for the message.
+	Header *commonpb.Header
 }
 
-// IsCommand returns true if message carries request.
+// IsCommand returns true if the message carries a command.
 func (msg *Message) IsCommand() bool {
 	return msg.Command != nil
 }
 
+// UndefinedResponse returns true if the message carries an UndefinedResponse command.
 func (msg *Message) UndefinedResponse() bool {
 	_, ok := msg.Command.(*UndefinedResponse)
 	return ok
 }
 
-// GetWorkerInfo reads worker information.
+// GetWorkerInfo requests worker metadata.
 type GetWorkerInfo struct {
 	RRVersion string `json:"rr_version"`
 	WWPID     int    `json:"ww_pid"`
 }
 
-// InvokeActivity invokes activity.
+// InvokeActivity invokes an activity on a worker.
 type InvokeActivity struct {
-	// Name defines activity name.
+	// Name is the activity type name.
 	Name string `json:"name"`
 
-	// Info contains execution context.
+	// Info contains the activity execution context.
 	Info activity.Info `json:"info"`
 
-	// HeartbeatDetails indicates that the payload also contains last heartbeat details.
-	HeartbeatDetails int `json:"heartbeatDetails,omitempty"`
+	// HeartbeatDetails is the number of trailing payloads containing heartbeat details.
+	HeartbeatDetails int `json:"heartbeatDetails,omitzero"`
 }
 
-// InvokeLocalActivity invokes local activity.
+// InvokeLocalActivity invokes a local activity on a worker.
 type InvokeLocalActivity struct {
-	// Name defines activity name.
+	// Name is the local activity type name.
 	Name string `json:"name"`
 
-	// Info contains execution context.
+	// Info contains the local activity execution context.
 	Info activity.Info `json:"info"`
 }
 
-// StartWorkflow sends worker command to start workflow.
+// StartWorkflow starts a workflow on a worker.
 type StartWorkflow struct {
-	// Info to define workflow context.
+	// Info defines the workflow context.
 	Info *workflow.Info `json:"info"`
-	// LastCompletion contains offset of last completion results.
-	LastCompletion int `json:"lastCompletion,omitempty"`
-	// Typed search attributes
+	// LastCompletion is the number of trailing payloads containing last completion results.
+	LastCompletion int `json:"lastCompletion,omitzero"`
+	// SearchAttributes holds typed search attributes for the workflow.
 	SearchAttributes map[string]*TypedSearchAttribute `json:"search_attributes,omitempty"`
 }
 
-// InvokeSignal invokes signal with a set of arguments.
+// InvokeSignal delivers a signal to a workflow.
 type InvokeSignal struct {
-	// RunID workflow run id.
+	// RunID is the workflow run ID.
 	RunID string `json:"runId"`
 
-	// Name of the signal.
+	// Name is the signal name.
 	Name string `json:"name"`
 }
 
-// InvokeQuery invokes a query with a set of arguments.
+// InvokeQuery invokes a query on a workflow.
 type InvokeQuery struct {
-	// RunID workflow run id.
+	// RunID is the workflow run ID.
 	RunID string `json:"runId"`
-	// Name of the query.
+	// Name is the query name.
 	Name string `json:"name"`
 }
 
+// InvokeUpdate invokes an update handler on a workflow.
 type InvokeUpdate struct {
-	// UpdateID is Workflow update ID
+	// UpdateID is the workflow update ID.
 	UpdateID string `json:"updateId"`
-	// RunID workflow run id.
+	// RunID is the workflow run ID.
 	RunID string `json:"runId"`
-	// Name of the query.
+	// Name is the update handler name.
 	Name string `json:"name"`
-	// Type of the update request.
+	// Type is the update request type.
 	Type string `json:"type"`
+	// Replay reports whether the workflow task is replaying history.
+	Replay bool `json:"replay,omitzero"`
 }
 
-// CancelWorkflow asks the worker to gracefully stop workflow, if possible (signal).
+// CancelWorkflow requests graceful cancellation of a workflow.
 type CancelWorkflow struct {
-	// RunID workflow run id.
+	// RunID is the workflow run ID.
 	RunID string `json:"runId"`
 	Cause string `json:"cause,omitempty"`
 }
 
-// DestroyWorkflow asks a worker to offload workflow from memory.
+// DestroyWorkflow removes a workflow from worker memory.
 type DestroyWorkflow struct {
-	// RunID workflow run id.
+	// RunID is the workflow run ID.
 	RunID string `json:"runId"`
 }
 
-// GetStackTrace asks the worker to return the current stack trace of a workflow.
+// GetStackTrace requests the current stack trace of a workflow.
 type GetStackTrace struct {
-	// RunID workflow run id.
+	// RunID is the workflow run ID.
 	RunID string `json:"runId"`
 }
 
-// ExecuteActivity command by workflow worker.
+// ExecuteActivity schedules an activity from a workflow worker.
 type ExecuteActivity struct {
-	// Name defines activity name.
+	// Name is the activity type name.
 	Name string `json:"name"`
-	// Options to run activity.
+	// Options holds activity scheduling options.
 	Options bindings.ExecuteActivityOptions `json:"options"`
 }
 
-// ExecuteLocalActivityOptions Since we use proto everywhere, we need to convert Activity options (proto) to non-proto LA options
+// ExecuteLocalActivityOptions holds local activity options decoded from JSON before conversion to Temporal SDK options.
 type ExecuteLocalActivityOptions struct {
 	ScheduleToCloseTimeout time.Duration
 	StartToCloseTimeout    time.Duration
@@ -227,77 +232,73 @@ type ExecuteLocalActivityOptions struct {
 	Summary                string
 }
 
-// ExecuteLocalActivity command by workflow worker.
+// ExecuteLocalActivity schedules a local activity from a workflow worker.
 type ExecuteLocalActivity struct {
-	// Name defines activity name.
+	// Name is the local activity type name.
 	Name string `json:"name"`
-	// Options to run activity.
+	// Options holds local activity execution options.
 	Options ExecuteLocalActivityOptions `json:"options"`
 }
 
-// ExecuteChildWorkflow executes child workflow.
+// ExecuteChildWorkflow starts a child workflow from a workflow worker.
 type ExecuteChildWorkflow struct {
-	// Name defines workflow name.
+	// Name is the child workflow type name.
 	Name string `json:"name"`
-	// Options to run activity.
+	// Options holds child workflow execution options.
 	Options bindings.WorkflowOptions `json:"options"`
 }
 
-// GetChildWorkflowExecution returns the WorkflowID and RunId of child workflow.
+// GetChildWorkflowExecution waits for the WorkflowID and RunID of a child workflow.
 type GetChildWorkflowExecution struct {
-	// ID of child workflow command.
+	// ID is the message ID of the ExecuteChildWorkflow command.
 	ID uint64 `json:"id"`
 }
 
-// UpsertMemo updates workflow memo.
+// UpsertMemo updates workflow memo entries.
 type UpsertMemo struct {
-	// Memos to update.
+	// Memo holds memo keys and values to update.
 	Memo map[string]any `json:"memo"`
 }
 
-// NewTimer starts a new timer.
+// NewTimer starts a workflow timer.
 type NewTimer struct {
-	// Milliseconds defines timer duration.
-	Milliseconds int `json:"ms"`
-	// Summary is a simple string identifying this timer. While it can be
-	// normal text, it is best to treat as a timer ID. This value will be
-	// visible in UI and CLI.
-	//
-	// NOTE: Experimental
+	// Milliseconds is the timer duration in milliseconds.
+	Milliseconds int64 `json:"ms"`
+	// Summary is a single-line description shown in the UI and CLI.
 	Summary string `json:"summary"`
 }
 
-// SideEffect to be recorded into the history.
+// SideEffect records a side effect in workflow history.
 type SideEffect struct {
 	Summary string `json:"summary"`
 }
 
-// GetVersion requests version marker.
+// GetVersion requests a version marker.
 type GetVersion struct {
 	ChangeID     string `json:"changeID"`
 	MinSupported int    `json:"minSupported"`
 	MaxSupported int    `json:"maxSupported"`
 }
 
-// CompleteWorkflow sent by the worker to complete workflow. Might include additional error as part of the payload.
+// CompleteWorkflow completes a workflow execution with payloads or a failure.
 type CompleteWorkflow struct{}
 
-// UpdateCompleted sent by worker to complete update
+// UpdateCompleted reports update execution completion.
 type UpdateCompleted struct {
 	ID string `json:"id"`
 }
 
-// UpdateValidated sent by worker to validate update
+// UpdateValidated reports update validation completion.
 type UpdateValidated struct {
 	ID string `json:"id"`
 }
 
-// ContinueAsNew restarts workflow with new running instance.
+// ContinueAsNew restarts a workflow as a new execution.
 type ContinueAsNew struct {
-	// Result defines workflow execution result.
+	// Name is the workflow type name for the new execution.
 	Name string `json:"name"`
 
-	// Options for continued as a new workflow.
+	// Options holds options for the new workflow execution.
 	Options struct {
 		TaskQueueName       string
 		WorkflowRunTimeout  time.Duration
@@ -305,23 +306,72 @@ type ContinueAsNew struct {
 	} `json:"options"`
 }
 
-// UpsertWorkflowSearchAttributes allows upsert search attributes
+// UpsertWorkflowSearchAttributes upserts untyped workflow search attributes.
 type UpsertWorkflowSearchAttributes struct {
 	SearchAttributes map[string]any `json:"searchAttributes"`
 }
 
+// TypedSearchAttribute represents one typed search attribute entry on the wire.
 type TypedSearchAttribute struct {
 	Type      TypedSearchAttributeType      `json:"type"`
 	Operation TypedSearchAttributeOperation `json:"operation,omitempty"`
 	Value     any                           `json:"value"`
 }
 
-// UpsertWorkflowTypedSearchAttributes allows upsert search attributes
+// UnmarshalJSON decodes IntType values directly into int64 so values above 2^53 keep exact precision.
+func (a *TypedSearchAttribute) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Type      TypedSearchAttributeType      `json:"type"`
+		Operation TypedSearchAttributeOperation `json:"operation,omitempty"`
+		Value     jsontext.Value                `json:"value"`
+	}
+	opts := jsonv1.DefaultOptionsV1()
+	if err := json.Unmarshal(data, &raw, opts); err != nil {
+		return err
+	}
+
+	a.Type = raw.Type
+	a.Operation = raw.Operation
+	a.Value = nil
+
+	trimmed := bytes.TrimSpace(raw.Value)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	if raw.Type == IntType {
+		var i int64
+		if err := json.Unmarshal(trimmed, &i, opts); err == nil {
+			a.Value = i
+			return nil
+		}
+
+		var s string
+		if err := json.Unmarshal(trimmed, &s, opts); err == nil {
+			if parsed, parseErr := strconv.ParseInt(s, 10, 64); parseErr == nil {
+				a.Value = parsed
+				return nil
+			}
+			a.Value = s
+			return nil
+		}
+	}
+
+	var v any
+	if err := json.Unmarshal(trimmed, &v, opts); err != nil {
+		return err
+	}
+	a.Value = v
+
+	return nil
+}
+
+// UpsertWorkflowTypedSearchAttributes upserts typed workflow search attributes.
 type UpsertWorkflowTypedSearchAttributes struct {
 	SearchAttributes map[string]*TypedSearchAttribute `json:"search_attributes"`
 }
 
-// SignalExternalWorkflow sends a signal to external workflow.
+// SignalExternalWorkflow sends a signal to an external workflow.
 type SignalExternalWorkflow struct {
 	Namespace         string `json:"namespace"`
 	WorkflowID        string `json:"workflowID"`
@@ -330,7 +380,7 @@ type SignalExternalWorkflow struct {
 	ChildWorkflowOnly bool   `json:"childWorkflowOnly"`
 }
 
-// CancelExternalWorkflow canceler external workflow.
+// CancelExternalWorkflow cancels an external workflow.
 type CancelExternalWorkflow struct {
 	Namespace  string `json:"namespace"`
 	WorkflowID string `json:"workflowID"`
@@ -338,22 +388,19 @@ type CancelExternalWorkflow struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
-// UndefinedResponse indicates that we should panic the workflow
+// UndefinedResponse signals that the workflow worker received an unexpected response.
 type UndefinedResponse struct {
 	Message string `json:"message"`
 }
 
-// Cancel one or multiple internal promises (activities, local activities, timers, child workflows).
+// Cancel cancels one or more pending workflow commands.
 type Cancel struct {
-	// CommandIDs to be canceled.
+	// CommandIDs lists command IDs to cancel.
 	CommandIDs []uint64 `json:"ids"`
 }
 
-// Panic triggers panic in a workflow process.
-type Panic struct {
-	// Message to include in the error.
-	Message string `json:"message"`
-}
+// Panic triggers a panic in the workflow task.
+type Panic struct{}
 
 // NexusLink is the JSON wire format for nexus.Link.
 type NexusLink struct {
@@ -367,6 +414,7 @@ type InvokeNexusOperation struct {
 	Operation       string            `json:"operation"`
 	Namespace       string            `json:"namespace,omitempty"`
 	TaskQueue       string            `json:"taskQueue,omitempty"`
+	Endpoint        string            `json:"endpoint,omitempty"`
 	RequestID       string            `json:"requestId"`
 	Callback        string            `json:"callback,omitempty"`
 	CallbackHeaders map[string]string `json:"callbackHeaders,omitempty"`
@@ -380,8 +428,9 @@ type CancelNexusOperation struct {
 	Operation      string `json:"operation"`
 	Namespace      string `json:"namespace,omitempty"`
 	TaskQueue      string `json:"taskQueue,omitempty"`
+	Endpoint       string `json:"endpoint,omitempty"`
 	OperationToken string `json:"operationToken"`
-	// Headers holds the HTTP headers from the caller cancel request.
+	// Headers holds HTTP headers from the caller cancel request.
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
@@ -428,7 +477,7 @@ type ExecuteNexusOperation struct {
 	NexusHeaders map[string]string     `json:"nexusHeaders,omitempty"`
 }
 
-// NexusOperationParams validates endpoint and service names and builds ExecuteNexusOperationParams.
+// NexusOperationParams validates endpoint, service, and operation names and builds ExecuteNexusOperationParams.
 func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payloads) (bindings.ExecuteNexusOperationParams, error) {
 	const op = errors.Op("nexus_operation_params")
 	const reservedPrefix = "__temporal_"
@@ -438,6 +487,9 @@ func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payload
 	}
 	if cmd.Service == "" {
 		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus service must not be empty"))
+	}
+	if cmd.Operation == "" {
+		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus operation must not be empty"))
 	}
 	if strings.HasPrefix(cmd.Endpoint, reservedPrefix) {
 		return bindings.ExecuteNexusOperationParams{}, errors.E(op, errors.Str("nexus endpoint cannot use reserved __temporal_ prefix"))
@@ -463,7 +515,7 @@ func (cmd ExecuteNexusOperation) NexusOperationParams(payloads *commonpb.Payload
 	return bindings.NewExecuteNexusOperationParams(client, cmd.Operation, input, options, cmd.NexusHeaders), nil
 }
 
-// ActivityParams maps activity command to activity params.
+// ActivityParams maps an ExecuteActivity command to Temporal SDK activity parameters.
 func (cmd ExecuteActivity) ActivityParams(env bindings.WorkflowEnvironment, payloads *commonpb.Payloads, header *commonpb.Header) bindings.ExecuteActivityParams {
 	params := bindings.ExecuteActivityParams{
 		ExecuteActivityOptions: cmd.Options,
@@ -479,50 +531,47 @@ func (cmd ExecuteActivity) ActivityParams(env bindings.WorkflowEnvironment, payl
 	return params
 }
 
-// LocalActivityParams maps activity command to activity params.
+// LocalActivityParams maps an ExecuteLocalActivity command to Temporal SDK local activity parameters.
 func (cmd ExecuteLocalActivity) LocalActivityParams(env bindings.WorkflowEnvironment, fn any, payloads *commonpb.Payloads, header *commonpb.Header) bindings.ExecuteLocalActivityParams {
-	if cmd.Options.StartToCloseTimeout == 0 {
+	switch {
+	case cmd.Options.StartToCloseTimeout == 0 && cmd.Options.ScheduleToCloseTimeout == 0:
 		cmd.Options.StartToCloseTimeout = time.Minute
-	}
-	if cmd.Options.ScheduleToCloseTimeout == 0 {
 		cmd.Options.ScheduleToCloseTimeout = time.Minute
+	case cmd.Options.StartToCloseTimeout == 0:
+		cmd.Options.StartToCloseTimeout = cmd.Options.ScheduleToCloseTimeout
+	case cmd.Options.ScheduleToCloseTimeout == 0:
+		cmd.Options.ScheduleToCloseTimeout = cmd.Options.StartToCloseTimeout
 	}
 
-	truTemOptions := bindings.ExecuteLocalActivityOptions{
-		ScheduleToCloseTimeout: cmd.Options.ScheduleToCloseTimeout,
-		StartToCloseTimeout:    cmd.Options.StartToCloseTimeout,
-		Summary:                cmd.Options.Summary,
-	}
-
+	var rp *temporal.RetryPolicy
 	if cmd.Options.RetryPolicy != nil {
-		rp := &temporal.RetryPolicy{
+		rp = &temporal.RetryPolicy{
 			InitialInterval:        cmd.Options.RetryPolicy.InitialInterval.AsDuration(),
 			BackoffCoefficient:     cmd.Options.RetryPolicy.BackoffCoefficient,
 			MaximumInterval:        cmd.Options.RetryPolicy.MaximumInterval.AsDuration(),
 			MaximumAttempts:        cmd.Options.RetryPolicy.MaximumAttempts,
 			NonRetryableErrorTypes: cmd.Options.RetryPolicy.NonRetryableErrorTypes,
 		}
-
-		truTemOptions.RetryPolicy = rp
 	}
 
-	params := bindings.ExecuteLocalActivityParams{
-		ExecuteLocalActivityOptions: truTemOptions,
-		Attempt:                     1,
-		ActivityFn:                  fn,
-		ActivityType:                cmd.Name,
-		InputArgs:                   []any{header, payloads},
-		WorkflowInfo:                env.WorkflowInfo(),
-		DataConverter:               env.GetDataConverter(),
-		FailureConverter:            env.GetFailureConverter(),
-		ScheduledTime:               env.Now(),
-		Header:                      header,
+	return bindings.ExecuteLocalActivityParams{
+		ScheduleToCloseTimeout: cmd.Options.ScheduleToCloseTimeout,
+		StartToCloseTimeout:    cmd.Options.StartToCloseTimeout,
+		RetryPolicy:            rp,
+		Summary:                cmd.Options.Summary,
+		Attempt:                1,
+		ActivityFn:             fn,
+		ActivityType:           cmd.Name,
+		InputArgs:              []any{header, payloads},
+		WorkflowInfo:           env.WorkflowInfo(),
+		DataConverter:          env.GetDataConverter(),
+		FailureConverter:       env.GetFailureConverter(),
+		ScheduledTime:          env.Now(),
+		Header:                 header,
 	}
-
-	return params
 }
 
-// WorkflowParams maps workflow command to workflow params.
+// WorkflowParams maps an ExecuteChildWorkflow command to Temporal SDK workflow parameters.
 func (cmd ExecuteChildWorkflow) WorkflowParams(env bindings.WorkflowEnvironment, payloads *commonpb.Payloads, header *commonpb.Header) bindings.ExecuteWorkflowParams {
 	params := bindings.ExecuteWorkflowParams{
 		WorkflowOptions: cmd.Options,
@@ -538,12 +587,12 @@ func (cmd ExecuteChildWorkflow) WorkflowParams(env bindings.WorkflowEnvironment,
 	return params
 }
 
-// ToDuration converts timer command to time.Duration.
+// ToDuration converts a timer command duration to time.Duration.
 func (cmd NewTimer) ToDuration() time.Duration {
 	return time.Millisecond * time.Duration(cmd.Milliseconds)
 }
 
-// CommandName returns command name (only for the commands sent to the worker)
+// CommandName returns the wire command name for outbound commands sent to PHP workers.
 func CommandName(cmd any) (string, error) {
 	const op = errors.Op("command_name")
 	switch cmd.(type) {
@@ -572,38 +621,14 @@ func CommandName(cmd any) (string, error) {
 	case CancelNexusOperation, *CancelNexusOperation:
 		return cancelNexusOperationCommand, nil
 	default:
-		return "", errors.E(op, errors.Errorf("undefined command type: %s", cmd))
+		return "", errors.E(op, errors.Errorf("undefined command type: %T", cmd))
 	}
 }
 
-// InitCommand reads command from binary payload
+// InitCommand allocates the Go command struct for an inbound command sent from a PHP worker.
 func InitCommand(name string) (any, error) {
 	const op = errors.Op("init_command")
 	switch name {
-	case getWorkerInfoCommand:
-		return &GetWorkerInfo{}, nil
-
-	case startWorkflowCommand:
-		return &StartWorkflow{}, nil
-
-	case invokeSignalCommand:
-		return &InvokeSignal{}, nil
-
-	case invokeQueryCommand:
-		return &InvokeQuery{}, nil
-
-	case destroyWorkflowCommand:
-		return &DestroyWorkflow{}, nil
-
-	case cancelWorkflowCommand:
-		return &CancelWorkflow{}, nil
-
-	case getStackTraceCommand:
-		return &GetStackTrace{}, nil
-
-	case invokeActivityCommand:
-		return &InvokeActivity{}, nil
-
 	case executeActivityCommand:
 		return &ExecuteActivity{}, nil
 
@@ -660,15 +685,6 @@ func InitCommand(name string) (any, error) {
 
 	case undefinedResponse:
 		return &UndefinedResponse{}, nil
-
-	case invokeUpdateCommand:
-		return &InvokeUpdate{}, nil
-
-	case invokeNexusOperationCommand:
-		return &InvokeNexusOperation{}, nil
-
-	case cancelNexusOperationCommand:
-		return &CancelNexusOperation{}, nil
 
 	case executeNexusOperationCommand:
 		return &ExecuteNexusOperation{}, nil
