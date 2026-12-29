@@ -52,7 +52,9 @@ type countingMetricsHandler struct {
 
 func (m *countingMetricsHandler) WithTags(map[string]string) client.MetricsHandler { return m }
 func (m *countingMetricsHandler) Counter(string) client.MetricsCounter             { return noopMetric{} }
-func (m *countingMetricsHandler) Timer(string) client.MetricsTimer                 { return noopMetric{} }
+
+func (m *countingMetricsHandler) Timer(string) client.MetricsTimer { return noopMetric{} }
+
 func (m *countingMetricsHandler) Gauge(name string) client.MetricsGauge {
 	return recordingGauge{name: name, h: m}
 }
@@ -167,11 +169,13 @@ func (e *workflowTestEnv) WorkflowInfo() *workflow.Info {
 	}
 }
 
-func (e *workflowTestEnv) Now() time.Time                                  { return e.now }
-func (e *workflowTestEnv) IsReplaying() bool                               { return e.replaying }
-func (e *workflowTestEnv) GetMetricsHandler() client.MetricsHandler        { return e.metrics }
-func (e *workflowTestEnv) GetDataConverter() converter.DataConverter       { return e.dataConverter }
+func (e *workflowTestEnv) Now() time.Time                            { return e.now }
+func (e *workflowTestEnv) IsReplaying() bool                         { return e.replaying }
+func (e *workflowTestEnv) GetMetricsHandler() client.MetricsHandler  { return e.metrics }
+func (e *workflowTestEnv) GetDataConverter() converter.DataConverter { return e.dataConverter }
+
 func (e *workflowTestEnv) GetFailureConverter() converter.FailureConverter { return e.failureConverter }
+
 func (e *workflowTestEnv) TypedSearchAttributes() temporal.SearchAttributes {
 	return temporal.NewSearchAttributes()
 }
@@ -180,9 +184,11 @@ func (e *workflowTestEnv) RegisterCancelHandler(fn func()) { e.cancelHandler = f
 func (e *workflowTestEnv) RegisterSignalHandler(fn func(string, *commonpb.Payloads, *commonpb.Header) error) {
 	e.signalHandler = fn
 }
+
 func (e *workflowTestEnv) RegisterQueryHandler(fn func(string, *commonpb.Payloads, *commonpb.Header) (*commonpb.Payloads, error)) {
 	e.queryHandler = fn
 }
+
 func (e *workflowTestEnv) RegisterUpdateHandler(fn func(string, string, *commonpb.Payloads, *commonpb.Header, bindings.UpdateCallbacks)) {
 	e.updateHandler = fn
 }
@@ -900,4 +906,95 @@ func TestWorkflow_StackTrace_ReportsFailure(t *testing.T) {
 
 	trace := wp.StackTrace()
 	assert.Contains(t, trace, "workflow process missing")
+}
+
+func TestWorkflow_ExecuteChildWorkflow_LateGetExecutionResolvesAfterCompletion(t *testing.T) {
+	env := newWorkflowTestEnv()
+	var gotComplete bindings.ResultHandler
+	var gotStarted func(bindings.WorkflowExecution, error)
+	env.executeChildFn = func(_ bindings.ExecuteWorkflowParams, cb bindings.ResultHandler, started func(bindings.WorkflowExecution, error)) {
+		gotComplete = cb
+		gotStarted = started
+	}
+
+	wp := NewWorkflowDefinition(nil, nil, &scriptedPool{}, slog.New(slog.DiscardHandler)).NewWorkflowDefinition().(*Workflow)
+	wp.Execute(env, nil, nil)
+	wp.mq.Flush()
+	wp.inLoop.Store(true)
+
+	require.NoError(t, wp.handleMessage(&internal.Message{
+		ID: 40,
+		Command: &internal.ExecuteChildWorkflow{
+			Name:    "ChildWf",
+			Options: bindings.WorkflowOptions{WorkflowID: "child-done", Namespace: "ns"},
+		},
+	}))
+
+	// Child starts and completes before PHP sends GetChildWorkflowExecution.
+	gotStarted(bindings.WorkflowExecution{ID: "child-done", RunID: "child-run-done"}, nil)
+	gotComplete(nil, nil)
+	wp.mq.Flush()
+
+	require.NoError(t, wp.handleMessage(&internal.Message{
+		ID:      41,
+		Command: &internal.GetChildWorkflowExecution{ID: 40},
+	}))
+
+	msgs := wp.mq.Messages()
+	require.Len(t, msgs, 1)
+	assert.Equal(t, uint64(41), msgs[0].ID)
+	assert.Nil(t, msgs[0].Failure)
+
+	var exec bindings.WorkflowExecution
+	require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(msgs[0].Payloads, &exec))
+	assert.Equal(t, "child-done", exec.ID)
+	assert.Equal(t, "child-run-done", exec.RunID)
+}
+
+func TestWorkflow_ExecuteNexusOperation_LateGetStartedResolvesAfterCompletion(t *testing.T) {
+	resultPayload, err := converter.GetDefaultDataConverter().ToPayload("sync-ok")
+	require.NoError(t, err)
+
+	var gotComplete func(*commonpb.Payload, error)
+	var gotStarted func(string, error)
+	env := &stubNexusWorkflowEnv{
+		executeFn: func(_ bindings.ExecuteNexusOperationParams, cb func(*commonpb.Payload, error), started func(string, error)) int64 {
+			gotComplete = cb
+			gotStarted = started
+			return 88
+		},
+	}
+	wp := newTestNexusWorkflow(env)
+
+	require.NoError(t, wp.handleMessage(&internal.Message{
+		ID: 80,
+		Command: &internal.ExecuteNexusOperation{
+			Endpoint:  "ep",
+			Service:   "GreetingService",
+			Operation: "greet",
+			Options:   internal.NexusOperationOptions{CancellationType: int(workflow.NexusOperationCancellationTypeAbandon)},
+		},
+	}))
+
+	// Sync operation starts and completes before PHP sends GetNexusOperationStarted.
+	gotStarted("", nil)
+	gotComplete(resultPayload, nil)
+
+	_, stillTracked := wp.nexusAbandonOps[80]
+	assert.False(t, stillTracked)
+
+	require.NoError(t, wp.handleMessage(&internal.Message{
+		ID:      81,
+		Command: &internal.GetNexusOperationStarted{ID: 80},
+	}))
+
+	msgs := wp.mq.Messages()
+	require.Len(t, msgs, 2)
+	assert.Equal(t, uint64(80), msgs[0].ID)
+	assert.Equal(t, uint64(81), msgs[1].ID)
+
+	var envelope internal.NexusStartEnvelope
+	require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(msgs[1].Payloads, &envelope))
+	assert.False(t, envelope.Async)
+	assert.Empty(t, envelope.Token)
 }
