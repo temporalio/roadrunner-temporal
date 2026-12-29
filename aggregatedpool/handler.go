@@ -266,7 +266,6 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 		startedCalled   bool
 		cancelRequested bool
 		finished        bool
-		returned        bool
 		inlineErr       error
 	)
 	completionCb := wp.createCallback(msgID, "ExecuteChildWorkflow")
@@ -277,9 +276,6 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 			finished = true
 			if err != nil {
 				inlineErr = err
-			}
-			if returned {
-				wp.ids.Discard(msgID)
 			}
 			completionCb(result, err)
 		},
@@ -304,7 +300,6 @@ func (wp *Workflow) handleExecuteChildWorkflow(msg *internal.Message, command *i
 			wp.ids.Push(msgID, r, e)
 		},
 	)
-	returned = true
 
 	if finished {
 		if !startedCalled && inlineErr != nil {
@@ -697,7 +692,6 @@ func (wp *Workflow) handleExecuteNexusOperation(msg *internal.Message, command *
 			completionCb(payloads, err)
 			if returned {
 				cleanup := func() {
-					wp.nexusStarted.Discard(msgID)
 					delete(wp.nexusAbandonOps, msgID)
 				}
 				if wp.inLoop.Load() {
